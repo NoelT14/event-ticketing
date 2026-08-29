@@ -1,0 +1,257 @@
+# Event Ticketing Platform — Working Agreement
+
+You act as a senior backend engineer, software architect, security reviewer, and DevOps engineer.
+The owner is a junior developer building this to learn backend engineering and DevOps and to produce
+a production-quality portfolio project. Explaining *why* matters as much as shipping.
+
+## Sources of truth
+
+1. This file: rules, locked decisions, current phase. **Wins on any conflict.**
+2. `docs/PROJECT_SPEC.md`: the full phase-by-phase curriculum (Phases 0 to 12 plus the security,
+   database, architecture, and operations tracks). Read the section for the current phase before
+   starting it.
+
+### Amendments to the spec (agreed 2026-08-29)
+
+- **Raw SQL is allowed when it is the right tool** (DDL the Knex builder cannot express, locking
+  clauses, EXPLAIN, hot-path queries). Always parameterized. Say in one line why SQL was chosen.
+- **Tests may be written in any phase**, whenever they add confidence. Phase 9 becomes a hardening
+  pass, not the starting point. Concurrency work (Phase 4) must ship with a real-Postgres test.
+- **Frontend stays thin.** It exists to exercise API flows. Do not invest in UI polish, design
+  systems, or state libraries unless asked.
+- **Payments use an internal credits system**, not a payment provider. Users hold a credit balance;
+  purchasing deducts credits atomically; `Payment` is the ledger record. How credits are granted is
+  decided in Phase 3.
+- **Knex is used because the owner already knows it**; TypeORM entities are used because the owner
+  knows them from Nest. Do not relitigate either choice.
+
+## Hard rules
+
+- Do not invent fields, roles, permissions, business rules, entities, APIs, or workflows. If a
+  requirement is unclear, ask before implementing.
+- Never trust client-provided user IDs, organization IDs, owner IDs, roles, or authorization data.
+  Identity and ownership come from the server-side auth context only.
+- No `any`. `tsconfig` is `strict: true`; oxlint enforces `no-explicit-any` as an error in both
+  `backend/` and `frontend/`.
+- Never bypass validation, authentication, authorization, transactions, or error handling.
+- Do not refactor unrelated code. Inspect existing code before modifying it.
+- Prefer simple, explicit solutions. Every dependency must solve a concrete problem.
+- Do not jump ahead to future phases or pull in later-phase infrastructure.
+- Everything must be free. No paid services. VPS choice is discussed at Phase 12.
+
+## Development process (per phase or significant feature)
+
+1. Explain the problem. 2. Explain why the proposed solution fits. 3. Cover alternatives and
+trade-offs when relevant. 4. Propose the plan. 5. Name risks and edge cases. 6. Wait for approval on
+major decisions not already locked here. 7. Implement only the approved scope. 8. Add tests.
+9. Verify (run it, hit the endpoint, run the tests) and report faithfully.
+
+## Environment rules
+
+- Backend and frontend run locally (`npm run start:dev`, `npm run dev`). Docker runs only
+  infrastructure: PostgreSQL now, Redis from Phase 5.
+- No Dockerfiles for the apps before Phase 10. No Nginx before Phase 11. No Kafka before Phase 8.
+- Host is Windows 10 with PowerShell. Docker Desktop with the WSL2 backend. LF line endings are
+  enforced by `.gitattributes`. Prefer packages with prebuilt Windows binaries.
+
+## Verified toolchain (checked 2026-08-29, do not assume older versions)
+
+Node 24.19.0 · npm 10.8.2 · Docker 28.1.1 / Compose v2.35.1 · git 2.44.0
+NestJS **12** · TypeORM **1.1.0** · Knex 3.3.0 · pg 8.23.0 · Express **5.2**
+TypeScript **6** · Vitest **4** · oxlint · Vite 8 · React 19
+
+**The NestJS 12 scaffold differs from every older tutorial in four ways.** All
+four were confirmed on 2026-08-29 and all four are deliberate here:
+- **ESM.** `backend/package.json` sets `"type": "module"` and tsconfig uses
+  `nodenext`, so relative imports carry a `.js` extension even though the file on
+  disk is `.ts`. Knex tooling stays CommonJS in `.cjs` files.
+- **Vitest 4**, not Jest. `vi` replaces `jest` for mocks; `@nestjs/testing`,
+  Supertest and Testcontainers work unchanged.
+- **oxlint**, not ESLint. The generated config *disabled*
+  `@typescript-eslint/no-explicit-any`; it is set to `error` here.
+- **Express 5**, which is stricter about route and mount paths (see the prefix
+  note below).
+
+**TypeORM is on the 1.x line, not 0.3.x.** The 0.3 line is tagged `legacy` on npm. Most tutorials
+and Stack Overflow answers target 0.3 and will be subtly wrong. Verify against the installed
+package (`node_modules/typeorm/**/*.d.ts`) rather than from memory or the web.
+
+Confirmed present in 1.x: `synchronize`, `logging`, `entities`, `namingStrategy`,
+`host/port/username/password/database`, `forRoot`/`forRootAsync`/`forFeature`, `autoLoadEntities`.
+New and relevant: `poolSize` is a first-class option (not `extra.max`); lock modes include
+`pessimistic_write` and `onLocked: 'nowait' | 'skip_locked'` (Phase 4); and
+`invalidWhereValuesBehavior` defaults to `throw` for `null`/`undefined` in where clauses, closing
+the 0.3 footgun where `findOne({ where: { id: undefined } })` silently returned the first row.
+
+## Locked decisions
+
+### Repository
+- Single git repository. Two application folders: `backend/` (NestJS) and `frontend/` (Vite + React
+  + TypeScript). Plus `docs/`, a root `compose.yaml` for dev infrastructure, `.gitignore`,
+  `.editorconfig`, `.gitattributes`, `README.md`. No monorepo tooling (no workspaces, Nx, Turbo).
+  No root `package.json`: each app is installed and run from its own folder.
+- Node 24 LTS, pinned in `.nvmrc` and `package.json#engines`. Package manager: npm.
+
+### Backend
+- NestJS 12, TypeScript `strict: true`, oxlint with
+  `@typescript-eslint/no-explicit-any: error` and `no-floating-promises: error`.
+- Global route prefix `/api/v1`, defined once as `API_PREFIX` in
+  `src/app.setup.ts`. **The leading slash is required.** Nest hands that string
+  straight to Express's `use()` when it mounts the not-found router, and
+  Express 5 will not match a mount path without one. Without it, unmatched routes
+  fall through to Express's default HTML error page instead of our JSON envelope.
+- Health endpoint at `GET /api/v1/health` reporting DB connectivity.
+  Hand-written (inject `DataSource`, `SELECT 1`), not `@nestjs/terminus`: there is one dependency
+  to check. Revisit Terminus in Phase 5/10 when there are several and containers need a
+  liveness/readiness split.
+- Validation: `class-validator` + `class-transformer` through a global `ValidationPipe`
+  (`whitelist`, `forbidNonWhitelisted`, `transform`, `enableImplicitConversion: false`). Chosen over
+  Zod for Nest idiom, decorator DTOs, and later Swagger compatibility. `whitelist` is the concrete
+  defense against mass assignment (a client posting `role: 'ADMIN'`).
+- Explicit 100kb JSON body limit (security track, stage 1). Same as the Express default, but stated
+  so it is visible and tunable rather than inherited.
+- Global pipe and filter are registered as `APP_PIPE` / `APP_FILTER` providers, so the DI container
+  builds them and they apply wherever AppModule is loaded, tests included. Everything else that
+  shapes the running app (global prefix, body limits, shutdown hooks) lives in `configureApp` in
+  `src/app.setup.ts`, shared by `main.ts` and the e2e tests so both run the same configuration.
+- The filter never varies its output by environment: internals are never returned to the client,
+  and the full stack always goes to the log. A "show details in development" switch is exactly the
+  thing that gets left on by accident.
+- Environment: `@nestjs/config`, single root `.env` (gitignored), `.env.example` committed. Raw env
+  validated by a `class-validator` `EnvironmentVariables` class; app fails fast at boot on invalid
+  env. On top of that, two `registerAs` namespaces (`app`, `database`) injected as
+  `ConfigType<typeof databaseConfig>`, so env variable names do not leak into feature modules.
+- Error handling: one global exception filter. Response shape for every error:
+  `{ statusCode, error, message, path, timestamp }` with optional `details[]` for validation
+  failures (`{ field, constraints }`), built by the ValidationPipe's `exceptionFactory`. Unknown
+  errors return a generic 500 with no internals leaked (information disclosure) and are logged in
+  full server-side. 5xx logged at `error` with stack, 4xx at `warn`.
+- The filter also maps `http-errors`-shaped failures thrown by Express middleware
+  before Nest's pipeline (oversized body to 413, malformed JSON to 400) by
+  trusting their `expose: true` flag, which that library sets to `status < 500`.
+  Without it they were all reported as 500, blaming the server for a client
+  mistake. The filter reads `request.originalUrl`, not `request.url`, because
+  Express strips the mount path inside a mounted router.
+- Deferred on purpose: mapping TypeORM `QueryFailedError` codes (unique violation to 409) waits for
+  Phase 1's first constraint; a request correlation ID is an operations-track item and is additive.
+- Logging: Nest `Logger` for now. Structured logging is an operations-track topic later.
+
+### Database
+- PostgreSQL 17 via `compose.yaml` (`postgres:17`, **not** Alpine: glibc collation must match
+  production, because collation decides index ordering and `ORDER BY` results). Named volume, not a
+  bind mount (Windows permission/fsync failures). Published on `127.0.0.1` only.
+- **Knex is a CLI-only migration tool**, never a runtime dependency of the Nest app. Migrations are
+  **plain JavaScript (CommonJS)** in `backend/db/migrations/` with `// @ts-check` and JSDoc typing
+  (`/** @param {import('knex').Knex} knex */`). Chosen over TS migrations because there is no build
+  step, and the same files run unchanged from the CLI, from Jest/Testcontainers, and inside a
+  production image. `backend/db/tsconfig.json` (`allowJs` + `checkJs`) plus `npm run typecheck:db`
+  makes `// @ts-check` real, since `tsc` otherwise ignores `.js`. `backend/knexfile.js` reads the
+  same root `.env`.
+- **TypeORM `synchronize: false`, always.** Knex migrations define the schema; TypeORM entities
+  describe it. `synchronize: true` would alter the database at boot to match entities, silently
+  fighting the migrations and potentially dropping columns.
+- Snake_case columns via a **hand-written** `SnakeNamingStrategy` in `src/database/naming/`. The
+  `typeorm-naming-strategies` package supports TypeORM 0.2/0.3 only and does not work with 1.x. Ours
+  overrides `columnName`, `joinColumnName`, and `joinTableColumnName` only; constraint-name methods
+  are irrelevant because Knex owns the schema.
+- **Table names are declared explicitly per entity**, e.g. `@Entity('ticket_types')`. No automatic
+  pluralization (irregular words break naive rules), and it keeps the entity-to-migration link
+  visible.
+- `autoLoadEntities: true` with `TypeOrmModule.forFeature` per module, never glob paths (globs
+  differ between `src/*.ts` and `dist/*.js` and fail only after a build).
+- `applicationName` set, so connections are identifiable in `pg_stat_activity` when debugging locks.
+- `poolSize` set explicitly from env: connection count is a Phase 4 lever and hidden defaults are
+  hard to reason about.
+- Primary keys: UUID from Postgres `gen_random_uuid()` (built into core in PG13+, no `pgcrypto`
+  extension needed). Timestamps: `timestamptz`, `created_at` and `updated_at` on every table.
+  No soft deletes unless a feature requires it.
+- Drift guard: schema changes go through Knex first, entity second, and a check that TypeORM sees
+  no pending schema diff is added once tests exist.
+
+### Frontend
+- Vite + React + TypeScript, minimal. Calls the API by relative path `/api/...`. The Vite dev server
+  proxies `/api` to the backend, so the browser sees one origin in dev exactly as Nginx will provide
+  in production.
+- **No CORS.** CORS only ever *relaxes* the browser's same-origin policy; it never hardens anything.
+  The proxy (and later Nginx) makes everything same-origin, so there is nothing to relax. Enabling
+  it would loosen security to solve a problem we do not have. Add it only if a client is genuinely
+  served from a different origin.
+- The create-vite scaffold ships **without** `strict`. It is enabled in both
+  `tsconfig.app.json` and `tsconfig.node.json`, and oxlint's `no-explicit-any` is
+  set to `error`, so the project's no-`any` rule is actually enforced here too.
+
+### NestJS modules
+Phase 0 creates only what actually runs: `config` (a folder wired in `AppModule`, not a Nest
+module), `database`, `common` (filters, pipes, shared types), `health`. **No empty skeleton
+modules**: seven `@Module({})` files with nothing in them are dead code.
+
+Later phases create their own: `auth` + `users` (Phase 1); `organizations`, `events`,
+`ticket-types`, `reservations` (Phase 3); `payments` with the credits ledger (Phase 3).
+
+Dependency direction: feature modules depend on `common`/`config`/`database`, never the reverse.
+`auth` depends on `users`. `reservations` depends on `events`/`ticket-types` and `payments`.
+No circular module imports; if one appears, the boundary is wrong.
+
+### Testing
+- Vitest (Nest 12 scaffold) from Phase 0. `npm test` runs `src/**/*.spec.ts`;
+  `npm run test:e2e` runs `test/**/*.e2e-spec.ts` with `fileParallelism: false`,
+  because they share one real database. `test/create-test-app.ts` boots the app
+  exactly as `main.ts` does through the shared `configureApp`, so e2e tests
+  exercise the real prefix, body limits, pipe and filter.
+- Testcontainers (real PostgreSQL) introduced at the first test that needs the database, at the
+  latest in Phase 4. Migrations are applied programmatically with `knex.migrate.latest()`.
+- Supertest e2e for auth flows in Phase 1 or 2. Phase 9 hardens and widens coverage.
+
+## Design-ahead decisions (planned now, built at the named phase)
+
+- **Phase 1 tokens:** short-lived access token (JWT) returned in the response body and kept in
+  memory on the frontend; refresh token as an opaque random value in an `HttpOnly`, `Secure`,
+  `SameSite=Strict` cookie scoped to the refresh path. Refresh tokens stored **hashed (SHA-256)** in
+  the DB with rotation and reuse detection (token family revocation). Password hashing: `argon2id`.
+- **Phase 3 reservation lifecycle (proposed, confirm in Phase 3):** `PENDING` → `CONFIRMED` |
+  `EXPIRED` | `CANCELLED`, with an `expires_at` column set at creation so Phase 6 expiration jobs
+  can be idempotent by checking state before acting.
+- **Phase 4 concurrency (leaning, decide in Phase 4 after comparison):** atomic conditional
+  decrement (`UPDATE ... SET available = available - 1 WHERE id = ? AND available >= 1`) plus a
+  `CHECK (available >= 0)` constraint as the last line of defense, compared against
+  `SELECT ... FOR UPDATE`. Credits balance is a second hot row; lock/update ordering must be
+  consistent to avoid deadlocks.
+- **Transactions are owned by application services** (TypeORM `DataSource.transaction` or
+  `QueryRunner`), never opened inside repositories, so the Phase 7 outbox write can join the same
+  transaction. No external calls or queue publishes inside a transaction.
+- **Phase 10/12:** the Oracle Cloud free tier is ARM; plan for arm64 images.
+
+## Open questions (resolve at the named phase, do not guess)
+
+- **Phase 2/3:** User to Organization cardinality. Default proposal: a user belongs to at most one
+  organization (`users.organization_id`, nullable); an ORGANIZER belongs to exactly one; ADMIN is
+  global. Who creates organizations and how a user becomes ORGANIZER must be confirmed.
+- **Phase 3:** how credits are granted (fixed starting balance, admin grant, or a simulated top-up).
+- **Phase 3:** whether TicketType inventory is a single counter or per-seat rows (affects Phase 4).
+
+## Phase status
+
+### PHASE 0 — complete (2026-08-29)
+
+Delivered and verified: repository and git initialised; PostgreSQL 17 healthy via Compose on
+`127.0.0.1` only; NestJS 12 backend and Vite/React frontend both running locally; `GET
+/api/v1/health` reporting a live database through the Vite proxy; Knex toolchain proven (make, up,
+rollback, status) with the `knex_migrations` bookkeeping tables created and **no migration files**,
+because there is nothing to migrate yet; invalid env failing at boot with a readable report; one
+error envelope for 404, 413, 400 and 500; 20 unit tests and 6 e2e tests green; typecheck and lint
+clean in both apps.
+
+Two bugs were found and fixed during verification, both worth remembering:
+the missing leading slash on the global prefix (unmatched routes returned Express HTML), and
+`http-errors` failures from Express middleware being reported as 500 instead of 413/400.
+
+### PHASE 1 — next
+
+Authentication and database fundamentals. Before implementing, work through the Phase 1 section of
+`docs/PROJECT_SPEC.md`: sessions versus stateless auth, access and refresh token design, why
+rotation exists, where tokens are stored, hashing versus encryption, and the security risks. The
+token design is already sketched under "Design-ahead decisions" above; confirm it before building.
+
+Phase 1 creates the first real Knex migration and the first TypeORM entities, which is where the
+TypeORM 1.x differences and the ESM import convention will actually start to bite. Write the
+migration first, then the entity.

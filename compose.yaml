@@ -1,0 +1,36 @@
+# Development infrastructure only.
+# The NestJS backend and React frontend run on the host, not in containers,
+# until Phase 10. See docs/PROJECT_SPEC.md.
+name: event-ticketing
+
+services:
+  postgres:
+    # Pinned major version. A major bump changes the on-disk format and the
+    # named volume below would refuse to start. Debian-based, not Alpine:
+    # glibc collation must match what production will use, because collation
+    # decides index ordering and ORDER BY results.
+    image: postgres:17
+    container_name: event-ticketing-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      # Bound to loopback. Without the 127.0.0.1 prefix Docker publishes on
+      # 0.0.0.0 and the database is reachable from the whole local network.
+      - "127.0.0.1:${POSTGRES_PORT}:5432"
+    volumes:
+      # Named volume, not a bind mount: bind-mounting the Postgres data
+      # directory on Windows causes permission and fsync failures.
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # $$ escapes the $ so the container's shell expands it, not Compose.
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  postgres_data:

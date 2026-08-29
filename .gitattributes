@@ -1,0 +1,12 @@
+# Normalize line endings. Authored on Windows, runs in Linux containers.
+* text=auto eol=lf
+
+# Never touch binaries
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.pdf binary

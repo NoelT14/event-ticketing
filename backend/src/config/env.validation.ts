@@ -1,0 +1,91 @@
+import { plainToInstance, Transform, Type } from 'class-transformer';
+import {
+  IsBoolean,
+  IsEnum,
+  IsInt,
+  IsNotEmpty,
+  IsString,
+  Max,
+  Min,
+  validateSync,
+} from 'class-validator';
+
+export enum NodeEnv {
+  Development = 'development',
+  Test = 'test',
+  Production = 'production',
+}
+
+/**
+ * The shape of every environment variable this application requires.
+ *
+ * Conversion is explicit on purpose. Environment values are always strings, and
+ * class-transformer's implicit conversion is surprising: `Boolean('false')` is
+ * `true`, which would silently invert every boolean flag. Numbers use
+ * `@Type(() => Number)`, booleans use an explicit `@Transform`.
+ */
+export class EnvironmentVariables {
+  @IsEnum(NodeEnv)
+  NODE_ENV: NodeEnv;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  PORT: number;
+
+  @IsString()
+  @IsNotEmpty()
+  POSTGRES_HOST: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  POSTGRES_PORT: number;
+
+  @IsString()
+  @IsNotEmpty()
+  POSTGRES_USER: string;
+
+  @IsString()
+  @IsNotEmpty()
+  POSTGRES_PASSWORD: string;
+
+  @IsString()
+  @IsNotEmpty()
+  POSTGRES_DB: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  DB_POOL_MAX: number;
+
+  @Transform(({ value }) => value === 'true' || value === true)
+  @IsBoolean()
+  DB_LOGGING: boolean;
+}
+
+/**
+ * Runs at boot, before anything else is constructed. Failing here is the point:
+ * a missing or malformed variable should stop the process immediately, not
+ * surface later as a confusing runtime error on the first request that needs it.
+ */
+export function validateEnv(raw: Record<string, unknown>): EnvironmentVariables {
+  const parsed = plainToInstance(EnvironmentVariables, raw);
+  const errors = validateSync(parsed, { skipMissingProperties: false });
+
+  if (errors.length > 0) {
+    const report = errors
+      .map((error) => {
+        const constraints = Object.values(error.constraints ?? {}).join('; ');
+        return `  ${error.property}: ${constraints}`;
+      })
+      .join('\n');
+
+    throw new Error(`Invalid environment configuration:\n${report}`);
+  }
+
+  return parsed;
+}
