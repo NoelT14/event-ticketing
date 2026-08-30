@@ -88,6 +88,11 @@ Run from `backend/`:
 
 Run from `frontend/`: `npm run dev`, `npm run build`, `npm run lint`.
 
+**Use the `db:*` scripts, never bare `npx knex`.** Knex will not auto-discover a
+`knexfile.cjs` (its built-in list of config extensions does not include `cjs`),
+so a direct `npx knex migrate:make name` fails with "Failed to resolve config
+file". The scripts pass `--knexfile knexfile.cjs`, which is what makes it work.
+
 ## Layout
 
 ```
@@ -125,9 +130,11 @@ change the database. Write the migration first, then the entity.
 
 **Migrations are `.cjs`, deliberately.** The backend is ESM (`"type": "module"`),
 but the Knex CLI loads its config and migrations with `require()`. A `.cjs`
-extension is always CommonJS regardless of the package type, so the CLI works
-with no flags, no loader and no transpiler. `npm run typecheck:db` type-checks
-them through their JSDoc annotations.
+extension is always CommonJS regardless of the package type, so no loader and no
+transpiler are needed. The one cost is that Knex will not auto-discover the
+config file, which is why every `db:*` script passes `--knexfile knexfile.cjs`.
+`npm run typecheck:db` type-checks the migrations through their JSDoc
+annotations.
 
 **The API is ESM.** Relative imports carry a `.js` extension even though the
 file on disk is `.ts` (`import { AppService } from './app.service.js'`). That is

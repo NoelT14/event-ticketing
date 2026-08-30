@@ -9,7 +9,9 @@ import { SnakeNamingStrategy } from './naming/snake-naming.strategy.js';
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule.forFeature(databaseConfig)],
       inject: [databaseConfig.KEY],
-      useFactory: (db: ConfigType<typeof databaseConfig>): TypeOrmModuleOptions => ({
+      useFactory: (
+        db: ConfigType<typeof databaseConfig>,
+      ): TypeOrmModuleOptions => ({
         type: 'postgres',
         host: db.host,
         port: db.port,

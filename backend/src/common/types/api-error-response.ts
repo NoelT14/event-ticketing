@@ -17,7 +17,9 @@ export interface ApiErrorResponse {
   details?: ValidationFailureDetail[];
 }
 
-export function isValidationFailureDetail(value: unknown): value is ValidationFailureDetail {
+export function isValidationFailureDetail(
+  value: unknown,
+): value is ValidationFailureDetail {
   if (typeof value !== 'object' || value === null) {
     return false;
   }

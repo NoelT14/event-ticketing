@@ -37,7 +37,11 @@ function isExposedHttpError(value: unknown): value is ExposedHttpError {
     return false;
   }
 
-  const candidate = value as { status?: unknown; expose?: unknown; message?: unknown };
+  const candidate = value as {
+    status?: unknown;
+    expose?: unknown;
+    message?: unknown;
+  };
 
   return (
     typeof candidate.status === 'number' &&
@@ -96,7 +100,9 @@ export class AllExceptionsFilter implements ExceptionFilter {
       // every other error reported `/api/v1/...`.
       path: request.originalUrl,
       timestamp: new Date().toISOString(),
-      ...(described.details === undefined ? {} : { details: described.details }),
+      ...(described.details === undefined
+        ? {}
+        : { details: described.details }),
     };
 
     this.log(exception, request, described);
@@ -136,19 +142,27 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
     return {
       statusCode,
-      error: typeof record.error === 'string' ? record.error : reasonPhrase(statusCode),
+      error:
+        typeof record.error === 'string'
+          ? record.error
+          : reasonPhrase(statusCode),
       message: this.readMessage(record, exception),
       details: this.readDetails(record.details),
     };
   }
 
-  private readMessage(record: Record<string, unknown>, exception: HttpException): string {
+  private readMessage(
+    record: Record<string, unknown>,
+    exception: HttpException,
+  ): string {
     if (typeof record.message === 'string') {
       return record.message;
     }
 
     if (Array.isArray(record.message)) {
-      return record.message.filter((part) => typeof part === 'string').join('; ');
+      return record.message
+        .filter((part) => typeof part === 'string')
+        .join('; ');
     }
 
     return exception.message;
@@ -168,7 +182,11 @@ export class AllExceptionsFilter implements ExceptionFilter {
    * 5xx is a server incident and gets the stack. 4xx is a client sending bad
    * input, which is normal traffic and must not drown the logs at error level.
    */
-  private log(exception: unknown, request: Request, described: DescribedError): void {
+  private log(
+    exception: unknown,
+    request: Request,
+    described: DescribedError,
+  ): void {
     const context = `${request.method} ${request.originalUrl} ${String(described.statusCode)}`;
 
     if (described.statusCode >= HttpStatus.INTERNAL_SERVER_ERROR) {

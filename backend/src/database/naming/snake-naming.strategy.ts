@@ -40,7 +40,10 @@ export class SnakeNamingStrategy
     return `${snakeCase(embeddedPrefixes.join('_'))}_${base}`;
   }
 
-  override joinColumnName(relationName: string, referencedColumnName: string): string {
+  override joinColumnName(
+    relationName: string,
+    referencedColumnName: string,
+  ): string {
     return snakeCase(`${relationName}_${referencedColumnName}`);
   }
 

@@ -14,10 +14,14 @@ export function flattenValidationErrors(
   const details: ValidationFailureDetail[] = [];
 
   for (const error of errors) {
-    const path = parentPath === '' ? error.property : `${parentPath}.${error.property}`;
+    const path =
+      parentPath === '' ? error.property : `${parentPath}.${error.property}`;
 
     if (error.constraints !== undefined) {
-      details.push({ field: path, constraints: Object.values(error.constraints) });
+      details.push({
+        field: path,
+        constraints: Object.values(error.constraints),
+      });
     }
 
     if (error.children !== undefined && error.children.length > 0) {
@@ -33,7 +37,9 @@ export function flattenValidationErrors(
  * exists. The alternative is letting the pipe stringify everything and having
  * the exception filter parse messages back apart, which is fragile.
  */
-export function validationExceptionFactory(errors: ValidationError[]): BadRequestException {
+export function validationExceptionFactory(
+  errors: ValidationError[],
+): BadRequestException {
   return new BadRequestException({
     message: 'Validation failed',
     details: flattenValidationErrors(errors),

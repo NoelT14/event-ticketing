@@ -46,7 +46,10 @@ describe('flattenValidationErrors', () => {
     ];
 
     expect(flattenValidationErrors(errors)).toEqual([
-      { field: 'password', constraints: ['password is too short', 'password needs a digit'] },
+      {
+        field: 'password',
+        constraints: ['password is too short', 'password needs a digit'],
+      },
     ]);
   });
 
@@ -66,13 +69,18 @@ describe('flattenValidationErrors', () => {
     const errors = [
       validationError('tickets', undefined, [
         validationError('0', undefined, [
-          validationError('quantity', { isPositive: 'quantity must be positive' }),
+          validationError('quantity', {
+            isPositive: 'quantity must be positive',
+          }),
         ]),
       ]),
     ];
 
     expect(flattenValidationErrors(errors)).toEqual([
-      { field: 'tickets.0.quantity', constraints: ['quantity must be positive'] },
+      {
+        field: 'tickets.0.quantity',
+        constraints: ['quantity must be positive'],
+      },
     ]);
   });
 

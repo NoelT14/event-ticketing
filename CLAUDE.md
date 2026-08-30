@@ -10,6 +10,8 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
 2. `docs/PROJECT_SPEC.md`: the full phase-by-phase curriculum (Phases 0 to 12 plus the security,
    database, architecture, and operations tracks). Read the section for the current phase before
    starting it.
+3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
+   and the slice-by-slice plan. `docs/PHASE_1.md` is the current one.
 
 ### Amendments to the spec (agreed 2026-08-29)
 
@@ -45,6 +47,12 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
 trade-offs when relevant. 4. Propose the plan. 5. Name risks and edge cases. 6. Wait for approval on
 major decisions not already locked here. 7. Implement only the approved scope. 8. Add tests.
 9. Verify (run it, hit the endpoint, run the tests) and report faithfully.
+
+**Slice workflow (agreed 2026-08-30).** Within a phase, work is cut into vertical slices: each one
+ends in something runnable, never a layer. For each slice, write the code and its reasoning into
+`docs/PHASE_<n>.md` first and stop. The owner reviews it there. Only on their approval write the
+real source files, run typecheck, lint and tests, and report. Then trim the code blocks out of the
+document, leaving the reasoning and what verified it, so the doc cannot drift from the code.
 
 ## Environment rules
 
@@ -132,8 +140,13 @@ the 0.3 footgun where `findOne({ where: { id: undefined } })` silently returned 
   Without it they were all reported as 500, blaming the server for a client
   mistake. The filter reads `request.originalUrl`, not `request.url`, because
   Express strips the mount path inside a mounted router.
-- Deferred on purpose: mapping TypeORM `QueryFailedError` codes (unique violation to 409) waits for
-  Phase 1's first constraint; a request correlation ID is an operations-track item and is additive.
+- **Unique violations are translated in the service, not the filter** (decided in Phase 1 slice 1,
+  revising the Phase 0 plan). The filter cannot know what a constraint *means*, so the best it could
+  produce is a vague "something already exists", and naming the constraint would leak schema detail.
+  `src/database/postgres-error.ts` exposes `isUniqueViolation(error, constraint)`; the service
+  catches it and throws a domain-specific `ConflictException`. An unrecognised unique violation stays
+  a 500, which is honest: it means an unanticipated constraint was hit, and that is a bug.
+- Deferred on purpose: a request correlation ID is an operations-track item and is additive.
 - Logging: Nest `Logger` for now. Structured logging is an operations-track topic later.
 
 ### Database
@@ -144,9 +157,14 @@ the 0.3 footgun where `findOne({ where: { id: undefined } })` silently returned 
   **plain JavaScript (CommonJS)** in `backend/db/migrations/` with `// @ts-check` and JSDoc typing
   (`/** @param {import('knex').Knex} knex */`). Chosen over TS migrations because there is no build
   step, and the same files run unchanged from the CLI, from Jest/Testcontainers, and inside a
-  production image. `backend/db/tsconfig.json` (`allowJs` + `checkJs`) plus `npm run typecheck:db`
-  makes `// @ts-check` real, since `tsc` otherwise ignores `.js`. `backend/knexfile.js` reads the
+  production image. `backend/tsconfig.db.json` (`allowJs` + `checkJs`) plus `npm run typecheck:db`
+  makes `// @ts-check` real, since `tsc` otherwise ignores `.js`. `backend/knexfile.cjs` reads the
   same root `.env`.
+- **Always drive Knex through the npm scripts, never bare `npx knex`.** Knex 3.3 hardcodes the
+  config extensions it will auto-discover as `['js','mjs','coffee','ts','eg','ls']`; `cjs` is not
+  among them, so `npx knex migrate:make x` fails with "Failed to resolve config file". The scripts
+  pass `--knexfile knexfile.cjs` explicitly, which is the only thing that makes it work. Generating
+  `.cjs` migrations is fully supported (`cjs.stub` ships with Knex); only auto-discovery is not.
 - **TypeORM `synchronize: false`, always.** Knex migrations define the schema; TypeORM entities
   describe it. `synchronize: true` would alter the database at boot to match entities, silently
   fighting the migrations and potentially dropping columns.
@@ -204,10 +222,21 @@ No circular module imports; if one appears, the boundary is wrong.
 
 ## Design-ahead decisions (planned now, built at the named phase)
 
-- **Phase 1 tokens:** short-lived access token (JWT) returned in the response body and kept in
-  memory on the frontend; refresh token as an opaque random value in an `HttpOnly`, `Secure`,
-  `SameSite=Strict` cookie scoped to the refresh path. Refresh tokens stored **hashed (SHA-256)** in
-  the DB with rotation and reuse detection (token family revocation). Password hashing: `argon2id`.
+- **Phase 1 tokens (confirmed 2026-08-30, full reasoning in `docs/PHASE_1.md`):** access token is a
+  JWT, HS256, 15 minutes, claims `sub`/`iat`/`exp` only, returned in the response body and held in
+  memory on the frontend. The verifier pins the algorithm rather than trusting the token header.
+  Refresh token is an opaque 32-byte random value in an `HttpOnly`, `Secure`, `SameSite=Strict`
+  cookie scoped to the refresh path, stored **SHA-256 hashed** with rotation, reuse detection and
+  family revocation. SHA-256 rather than argon2 there on purpose: slow hashing compensates for low
+  entropy, and a 256-bit random value has none of that problem.
+- **Phase 1 password hashing:** `@node-rs/argon2` (argon2id), not the `argon2` package. It ships
+  prebuilt binaries for `win32-x64-msvc` and `linux-arm64-gnu`, so it installs without node-gyp on
+  Windows now and on Oracle's ARM free tier in Phase 12.
+- **Phase 1 guard:** hand-written `JwtAuthGuard` on top of `@nestjs/jwt`. No Passport: it adds two
+  dependencies and hides the token extraction and verification, and one strategy does not justify
+  the abstraction.
+- **`users.role` is deferred to Phase 2.** Phase 1 implements no authorization, so a column nothing
+  reads would be dead code; Phase 2 gets a genuine `ALTER TABLE` migration instead.
 - **Phase 3 reservation lifecycle (proposed, confirm in Phase 3):** `PENDING` → `CONFIRMED` |
   `EXPIRED` | `CANCELLED`, with an `expires_at` column set at creation so Phase 6 expiration jobs
   can be idempotent by checking state before acting.
@@ -245,13 +274,19 @@ Two bugs were found and fixed during verification, both worth remembering:
 the missing leading slash on the global prefix (unmatched routes returned Express HTML), and
 `http-errors` failures from Express middleware being reported as 500 instead of 413/400.
 
-### PHASE 1 — next
+### PHASE 1 — in progress (started 2026-08-30)
 
-Authentication and database fundamentals. Before implementing, work through the Phase 1 section of
-`docs/PROJECT_SPEC.md`: sessions versus stateless auth, access and refresh token design, why
-rotation exists, where tokens are stored, hashing versus encryption, and the security risks. The
-token design is already sketched under "Design-ahead decisions" above; confirm it before building.
+Authentication and database fundamentals. Planned and tracked in `docs/PHASE_1.md`, which holds the
+design reasoning, the schema, the endpoint contracts and the slice breakdown.
 
-Phase 1 creates the first real Knex migration and the first TypeORM entities, which is where the
-TypeORM 1.x differences and the ESM import convention will actually start to bite. Write the
-migration first, then the entity.
+Work is cut into vertical slices, not layers: each one ends in something runnable and testable.
+
+- **Slice 0, design brief:** written, awaiting approval. Three open items are listed at the end of
+  it (whether register returns tokens, whether a 409 on duplicate email is acceptable given the
+  enumeration leak, and whether login rate limiting waits for Redis in Phase 5).
+- Slice 1, users and registration. Slice 2, login and access tokens. Slice 3, refresh with rotation
+  and reuse detection. Slice 4, logout and hardening.
+
+Phase 1 creates the first real Knex migration, the first TypeORM entities, the first relationship
+and the first transaction, which is where the TypeORM 1.x differences and the ESM import convention
+will actually start to bite. Write the migration first, then the entity.

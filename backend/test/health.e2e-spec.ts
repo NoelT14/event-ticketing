@@ -14,7 +14,9 @@ describe('Health (e2e)', () => {
   });
 
   it('reports the database as up behind the /api/v1 prefix', async () => {
-    const response = await request(app.getHttpServer()).get('/api/v1/health').expect(200);
+    const response = await request(app.getHttpServer())
+      .get('/api/v1/health')
+      .expect(200);
 
     expect(response.body).toMatchObject({ status: 'ok', database: 'up' });
     expect(typeof response.body.uptimeSeconds).toBe('number');

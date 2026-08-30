@@ -72,7 +72,9 @@ export class EnvironmentVariables {
  * a missing or malformed variable should stop the process immediately, not
  * surface later as a confusing runtime error on the first request that needs it.
  */
-export function validateEnv(raw: Record<string, unknown>): EnvironmentVariables {
+export function validateEnv(
+  raw: Record<string, unknown>,
+): EnvironmentVariables {
   const parsed = plainToInstance(EnvironmentVariables, raw);
   const errors = validateSync(parsed, { skipMissingProperties: false });
 

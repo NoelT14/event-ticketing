@@ -53,7 +53,10 @@ describe('Error envelope (e2e)', () => {
       .send('{"broken":')
       .expect(400);
 
-    expect(response.body).toMatchObject({ statusCode: 400, error: 'Bad Request' });
+    expect(response.body).toMatchObject({
+      statusCode: 400,
+      error: 'Bad Request',
+    });
   });
 
   it('never leaks internals in an error response', async () => {

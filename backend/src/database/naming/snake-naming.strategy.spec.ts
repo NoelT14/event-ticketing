@@ -27,17 +27,23 @@ describe('SnakeNamingStrategy', () => {
     });
 
     it('prefixes embedded columns', () => {
-      expect(strategy.columnName('city', '', ['billingAddress'])).toBe('billing_address_city');
+      expect(strategy.columnName('city', '', ['billingAddress'])).toBe(
+        'billing_address_city',
+      );
     });
   });
 
   describe('joinColumnName', () => {
     it('builds the foreign key column from the relation and referenced column', () => {
-      expect(strategy.joinColumnName('organization', 'id')).toBe('organization_id');
+      expect(strategy.joinColumnName('organization', 'id')).toBe(
+        'organization_id',
+      );
     });
 
     it('snake-cases a camelCase relation name', () => {
-      expect(strategy.joinColumnName('ticketType', 'id')).toBe('ticket_type_id');
+      expect(strategy.joinColumnName('ticketType', 'id')).toBe(
+        'ticket_type_id',
+      );
     });
   });
 
@@ -47,7 +53,9 @@ describe('SnakeNamingStrategy', () => {
     });
 
     it('prefers the explicit column name', () => {
-      expect(strategy.joinTableColumnName('event', 'ignored', 'id')).toBe('event_id');
+      expect(strategy.joinTableColumnName('event', 'ignored', 'id')).toBe(
+        'event_id',
+      );
     });
   });
 });

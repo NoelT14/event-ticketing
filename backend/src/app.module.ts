@@ -1,6 +1,7 @@
 import { Module, ValidationPipe } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { APP_FILTER, APP_PIPE } from '@nestjs/core';
+import { AuthModule } from './auth/auth.module.js';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter.js';
 import { validationExceptionFactory } from './common/validation/validation-exception-factory.js';
 import { appConfig } from './config/app.config.js';
@@ -27,6 +28,8 @@ import { HealthModule } from './health/health.module.js';
     }),
     DatabaseModule,
     HealthModule,
+    // UsersModule arrives through AuthModule
+    AuthModule,
   ],
   providers: [
     {
@@ -61,4 +64,4 @@ import { HealthModule } from './health/health.module.js';
     },
   ],
 })
-export class AppModule {}
+export class AppModule { }
