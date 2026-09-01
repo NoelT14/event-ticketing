@@ -15,4 +15,17 @@ export class UsersService {
 
     return this.usersRepo.save(user);
   }
+
+  // Named for the credential it pulls in: passwordHash is select: false.
+  async findByEmailWithPasswordHash(email: string): Promise<User | null> {
+    return this.usersRepo
+      .createQueryBuilder('user')
+      .addSelect('user.passwordHash')
+      .where('user.email = :email', { email })
+      .getOne();
+  }
+
+  async findById(id: string): Promise<User | null> {
+    return this.usersRepo.findOne({ where: { id } });
+  }
 }

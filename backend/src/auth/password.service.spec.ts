@@ -4,12 +4,15 @@ describe('PasswordService', () => {
   const passwords = new PasswordService();
   const plain = 'correct horse battery staple';
 
+  beforeAll(async () => {
+    // Nest calls this in the running app; a plain `new` does not.
+    await passwords.onModuleInit();
+  });
+
   it('produces an argon2id hash with the expected cost parameters', async () => {
     const hashed = await passwords.hash(plain);
 
-    // Asserted rather than assumed: argon2id is the library's default and is
-    // never named in our code, because `isolatedModules` forbids referencing
-    // its ambient const enum.
+    // Asserted, not assumed: the algorithm is never named in our code.
     expect(hashed.startsWith('$argon2id$')).toBe(true);
     expect(hashed).toContain('m=19456,t=2,p=1');
   });
@@ -20,7 +23,6 @@ describe('PasswordService', () => {
       passwords.hash(plain),
     ]);
 
-    // Different salts. Cracking one stored password must not crack another.
     expect(first).not.toBe(second);
   });
 
@@ -37,5 +39,18 @@ describe('PasswordService', () => {
     const hashed = await passwords.hash(plain);
 
     expect(hashed).not.toContain(plain);
+  });
+
+  it('returns false when there is no stored hash', async () => {
+    expect(await passwords.verifyAgainst(undefined, 'anything at all')).toBe(
+      false,
+    );
+  });
+
+  it('verifies against a real stored hash', async () => {
+    const hashed = await passwords.hash(plain);
+
+    expect(await passwords.verifyAgainst(hashed, plain)).toBe(true);
+    expect(await passwords.verifyAgainst(hashed, 'wrong')).toBe(false);
   });
 });

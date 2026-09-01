@@ -13,9 +13,9 @@ the schema; TypeORM only describes it.
 | --- | --- | --- | --- |
 | 0 | Design brief | Decisions, schema, endpoint contracts | approved |
 | 1 | Users and registration | `users` migration, `User` entity, argon2id, `POST /auth/register` | done |
-| 2 | Login and access tokens | `POST /auth/login`, `JwtAuthGuard`, `GET /auth/me` | **drafted, awaiting review** |
-| 3 | Refresh, rotation, reuse detection | `refresh_tokens` migration, first relationship, first transaction, `POST /auth/refresh` | not started |
-| 4 | Logout and hardening | `POST /auth/logout`, negative security tests | not started |
+| 2 | Login and access tokens | `POST /auth/login`, `JwtAuthGuard`, `GET /auth/me` | done |
+| 3 | Refresh, rotation, reuse detection | `refresh_tokens` migration, first relationship, first transaction, `POST /auth/refresh` | done |
+| 4 | Logout and hardening | `POST /auth/logout`, negative security tests | done |
 
 ---
 
@@ -465,727 +465,252 @@ recorded because most are worth recognising again:
 
 # Slice 2 — Login and access tokens
 
-**Drafted, awaiting review.** Nothing below has been written to the project yet.
-On approval it goes into the source tree, gets typechecked, linted and tested,
-and then the code blocks are trimmed out, leaving the reasoning and the record.
-
-## What ships
-
-- `POST /api/v1/auth/login`, returning a signed access token.
-- A hand-written `JwtAuthGuard`. No Passport, per the locked decision.
-- `GET /api/v1/auth/me`, the first protected route.
-- A `@CurrentUserId()` decorator: the only way a handler learns who is calling.
-- Timing-equalised login, so a wrong password and an unknown account are
-  indistinguishable.
-
-One new dependency: `@nestjs/jwt` (it bundles `jsonwebtoken` 9.0.3 and its
-types, so nothing else is needed).
-
-**Not in this slice:** the refresh token, its cookie, and logout. Those are
-slice 3. Until then a session dies on page reload, which is expected rather than
-broken, because the refresh token is what restores it.
-
-## New environment variables
-
-Added to `.env` and `.env.example`:
-
-```
-JWT_SECRET=<generate one, see below>
-JWT_ACCESS_TTL_SECONDS=900
-```
-
-Generate a secret with:
-
-```
-node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"
-```
-
-And in `src/config/env.validation.ts`, on `EnvironmentVariables`:
-
-```ts
-  // HS256 is only as strong as this value. A short or guessable secret can be
-  // brute-forced offline against a single captured token, after which anyone
-  // can mint a token for any user. 32 characters is a floor, not a target.
-  @IsString()
-  @MinLength(32)
-  JWT_SECRET: string;
-
-  @Type(() => Number)
-  @IsInt()
-  @Min(60)
-  @Max(3600)
-  JWT_ACCESS_TTL_SECONDS: number;
-```
-
-The upper bound matters as much as the lower one. The access token cannot be
-revoked, so its lifetime *is* the exposure window for a stolen one; an hour is
-the most this design should ever allow.
-
-## 1. The config slice
-
-`backend/src/config/auth.config.ts`
-
-```ts
-import { registerAs } from '@nestjs/config';
-import { requiredEnv } from './required-env.js';
-
-export const authConfig = registerAs('auth', () => ({
-  jwtSecret: requiredEnv('JWT_SECRET'),
-  accessTtlSeconds: Number(requiredEnv('JWT_ACCESS_TTL_SECONDS')),
-}));
-```
-
-Add `authConfig` to the `load` array in `src/app.module.ts`, alongside
-`appConfig` and `databaseConfig`.
-
-## 2. Wiring JwtModule
-
-In `backend/src/auth/auth.module.ts`:
-
-```ts
-JwtModule.registerAsync({
-  imports: [ConfigModule.forFeature(authConfig)],
-  inject: [authConfig.KEY],
-  useFactory: (auth: ConfigType<typeof authConfig>): JwtModuleOptions => ({
-    secret: auth.jwtSecret,
-    signOptions: {
-      algorithm: 'HS256',
-      expiresIn: auth.accessTtlSeconds,
-    },
-    verifyOptions: {
-      // Pinned, and this line is the important one. Without it the verifier
-      // trusts the algorithm named in the token's own header, which is the
-      // classic JWT forgery: send `alg: none` and drop the signature, or take
-      // an RS256 setup and re-sign with HS256 using the public key as the
-      // shared secret. Never let the attacker choose the algorithm.
-      algorithms: ['HS256'],
-    },
-  }),
-}),
-```
-
-## 3. Issuing and verifying tokens
-
-`backend/src/auth/access-token.service.ts`
-
-Signing and verifying live in one place because two callers need them: the login
-flow signs, and the guard verifies.
-
-```ts
-import { Inject, Injectable } from '@nestjs/common';
-import type { ConfigType } from '@nestjs/config';
-import { JwtService } from '@nestjs/jwt';
-import { authConfig } from '../config/auth.config.js';
-
-/**
- * Deliberately minimal. A JWT is signed, not encrypted: anyone holding it can
- * base64-decode the payload and read every claim. So it carries an identifier
- * and nothing else, no email and no personal data.
- */
-export interface AccessTokenPayload {
-  sub: string;
-}
-
-export interface IssuedAccessToken {
-  accessToken: string;
-  expiresIn: number;
-}
-
-function isAccessTokenPayload(value: unknown): value is AccessTokenPayload {
-  if (typeof value !== 'object' || value === null) {
-    return false;
-  }
-
-  const candidate = value as { sub?: unknown };
-
-  return typeof candidate.sub === 'string' && candidate.sub.length > 0;
-}
-
-@Injectable()
-export class AccessTokenService {
-  constructor(
-    private readonly jwtService: JwtService,
-    @Inject(authConfig.KEY)
-    private readonly auth: ConfigType<typeof authConfig>,
-  ) {}
-
-  async issue(userId: string): Promise<IssuedAccessToken> {
-    const accessToken = await this.jwtService.signAsync({ sub: userId });
-
-    // Returned so the client knows when to refresh, rather than decoding the
-    // token to find out. Seconds, matching the `expires_in` convention.
-    return { accessToken, expiresIn: this.auth.accessTtlSeconds };
-  }
-
-  /**
-   * Throws if the token is expired, tampered with, signed with another secret,
-   * or signed with an algorithm we do not accept.
-   */
-  async verify(token: string): Promise<AccessTokenPayload> {
-    const payload: unknown = await this.jwtService.verifyAsync(token);
-
-    // A valid signature only proves we issued it. The shape is still checked
-    // rather than trusted, so a payload without a usable subject cannot slip
-    // through as `undefined` and become an identity later.
-    if (!isAccessTokenPayload(payload)) {
-      throw new Error('Access token payload has no subject');
-    }
-
-    return payload;
-  }
-}
-```
-
-## 4. Reading a user with the password hash
-
-Added to `backend/src/users/users.service.ts`:
-
-```ts
-  /**
-   * Named for exactly what it does. `passwordHash` is `select: false`, so it
-   * only arrives when a query explicitly asks for it, and a call site that
-   * pulls a credential into memory should be obvious at a glance.
-   */
-  async findByEmailWithPasswordHash(email: string): Promise<User | null> {
-    return this.usersRepo
-      .createQueryBuilder('user')
-      .addSelect('user.passwordHash')
-      .where('user.email = :email', { email })
-      .getOne();
-  }
-
-  async findById(id: string): Promise<User | null> {
-    return this.usersRepo.findOne({ where: { id } });
-  }
-```
-
-`findById` does *not* select the hash, so `GET /auth/me` cannot leak it even if
-someone later returns the entity directly by mistake.
-
-## 5. Equalising the two failure paths
-
-Added to `backend/src/auth/password.service.ts`:
-
-```ts
-import { randomBytes } from 'node:crypto';
-import { Injectable, type OnModuleInit } from '@nestjs/common';
-
-export class PasswordService implements OnModuleInit {
-  private dummyHash: string;
-
-  async onModuleInit(): Promise<void> {
-    // A real argon2id hash, at the parameters above, over a random value
-    // nobody can ever submit. Computed at boot rather than hardcoded so it can
-    // never drift out of step with the cost parameters.
-    this.dummyHash = await this.hash(randomBytes(32).toString('base64url'));
-  }
-
-  /**
-   * Verifies against the stored hash when the account exists, and burns the
-   * identical amount of work against a throwaway hash when it does not.
-   *
-   * Without this, "no such user" returns in microseconds while "wrong
-   * password" takes roughly 40 ms. That gap is measurable over the network,
-   * and it turns the login form into an oracle for enumerating which email
-   * addresses have accounts. Returning the same message is not enough on its
-   * own if the timing still answers the question.
-   */
-  async verifyAgainst(hashed: string | undefined, plain: string): Promise<boolean> {
-    const target = hashed ?? this.dummyHash;
-    const matches = await argon2Verify(target, plain);
-
-    return hashed === undefined ? false : matches;
-  }
-}
-```
-
-## 6. Login
-
-`backend/src/auth/dto/login.dto.ts`
-
-```ts
-import { Transform } from 'class-transformer';
-import { IsEmail, IsString, MaxLength } from 'class-validator';
-
-export class LoginDto {
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toLowerCase() : value))
-  @IsEmail()
-  @MaxLength(254)
-  email: string;
-
-  // No @MinLength here, deliberately, even though registration requires 12.
-  // Enforcing the policy on login would answer "is this password even the
-  // right shape?" with a 400 instead of a 401, which leaks the rules and
-  // separates a malformed attempt from a wrong one. The maximum stays, purely
-  // to bound hashing work.
-  @IsString()
-  @MaxLength(128)
-  password: string;
-}
-```
-
-Added to `backend/src/auth/auth.service.ts`:
-
-```ts
-  async login(loginDto: LoginDto): Promise<IssuedAccessToken> {
-    const user = await this.usersService.findByEmailWithPasswordHash(loginDto.email);
-
-    const passwordMatches = await this.passwordService.verifyAgainst(
-      user?.passwordHash,
-      loginDto.password,
-    );
-
-    // One status, one message, for both causes. "No account with that email"
-    // is friendlier and turns the login form into an account-enumeration tool.
-    if (user === null || !passwordMatches) {
-      throw new UnauthorizedException('Invalid email or password');
-    }
-
-    return this.accessTokenService.issue(user.id);
-  }
-
-  async me(userId: string): Promise<UserResponse> {
-    const user = await this.usersService.findById(userId);
-
-    // A structurally valid, unexpired token for an account that has since been
-    // deleted. Rare, but it is the case that turns into a crash if unhandled.
-    if (user === null) {
-      throw new UnauthorizedException('Account no longer exists');
-    }
-
-    return toUserResponse(user);
-  }
-```
-
-## 7. The guard
-
-`backend/src/auth/authenticated-request.ts`
-
-```ts
-import type { Request } from 'express';
-
-export interface AuthenticatedRequest extends Request {
-  authenticatedUserId?: string;
-}
-```
-
-A local interface rather than global declaration merging on Express's `Request`.
-Merging would make `authenticatedUserId` look available on every request in the
-codebase, including unprotected ones, which is precisely the wrong impression.
-
-`backend/src/auth/jwt-auth.guard.ts`
-
-```ts
-import {
-  type CanActivate,
-  type ExecutionContext,
-  Injectable,
-  UnauthorizedException,
-} from '@nestjs/common';
-import { AccessTokenService } from './access-token.service.js';
-import type { AuthenticatedRequest } from './authenticated-request.js';
-
-const BEARER_PREFIX = 'Bearer ';
-
-function extractBearerToken(request: AuthenticatedRequest): string | null {
-  const header = request.headers.authorization;
-
-  if (typeof header !== 'string' || !header.startsWith(BEARER_PREFIX)) {
-    return null;
-  }
-
-  const token = header.slice(BEARER_PREFIX.length).trim();
-
-  return token.length > 0 ? token : null;
-}
-
-@Injectable()
-export class JwtAuthGuard implements CanActivate {
-  constructor(private readonly accessTokenService: AccessTokenService) {}
-
-  async canActivate(context: ExecutionContext): Promise<boolean> {
-    const request = context.switchToHttp().getRequest<AuthenticatedRequest>();
-    const token = extractBearerToken(request);
-
-    if (token === null) {
-      throw new UnauthorizedException('Missing access token');
-    }
-
-    try {
-      const payload = await this.accessTokenService.verify(token);
-
-      // The single place an identity is ever attached to a request. Nothing
-      // downstream may read a user id from a body, a query parameter or a
-      // header, which is what makes "never trust the client" enforceable
-      // rather than a rule people have to remember.
-      request.authenticatedUserId = payload.sub;
-    } catch {
-      // Expired, tampered, wrong secret, wrong algorithm, malformed: all one
-      // response. Telling a client *why* its token failed helps an attacker
-      // more than it helps a legitimate user, who simply refreshes.
-      throw new UnauthorizedException('Invalid access token');
-    }
-
-    return true;
-  }
-}
-```
-
-`ExecutionContext` is the abstraction that lets the same guard work over HTTP,
-WebSockets or microservice transports; `switchToHttp()` is us narrowing it to
-the one we actually use.
-
-## 8. Reading the authenticated user
-
-`backend/src/auth/current-user-id.decorator.ts`
-
-```ts
-import {
-  createParamDecorator,
-  type ExecutionContext,
-  InternalServerErrorException,
-} from '@nestjs/common';
-import type { AuthenticatedRequest } from './authenticated-request.js';
-
-export const CurrentUserId = createParamDecorator(
-  (_data: unknown, context: ExecutionContext): string => {
-    const request = context.switchToHttp().getRequest<AuthenticatedRequest>();
-    const userId = request.authenticatedUserId;
-
-    if (userId === undefined) {
-      // Only reachable when a route uses this decorator without JwtAuthGuard.
-      // That is our wiring bug, not a client mistake, so it must fail loudly
-      // as a 500 rather than quietly hand the handler `undefined` and let an
-      // unauthenticated request be treated as somebody.
-      throw new InternalServerErrorException('Route is not protected by JwtAuthGuard');
-    }
-
-    return userId;
-  },
-);
-```
-
-That guard clause is small but it is the difference between a forgotten
-`@UseGuards` being an obvious 500 in testing and being a silent authorization
-hole in production.
-
-## 9. Controller and module
-
-Added to `backend/src/auth/auth.controller.ts`:
-
-```ts
-  // Nest defaults POST to 201. Login creates nothing, so it answers 200.
-  @Post('login')
-  @HttpCode(HttpStatus.OK)
-  async login(@Body() loginDto: LoginDto): Promise<IssuedAccessToken> {
-    return this.authService.login(loginDto);
-  }
-
-  @UseGuards(JwtAuthGuard)
-  @Get('me')
-  async me(@CurrentUserId() userId: string): Promise<UserResponse> {
-    return this.authService.me(userId);
-  }
-```
-
-`backend/src/auth/auth.module.ts` gains the JwtModule registration from
-section 2, plus:
-
-```ts
-  providers: [AuthService, PasswordService, AccessTokenService, JwtAuthGuard],
-  // Exported because Phase 2 and Phase 3 modules will protect their own routes
-  // with the same guard.
-  exports: [JwtAuthGuard, AccessTokenService],
-```
-
-## 10. Tests
-
-`backend/src/auth/access-token.service.spec.ts` (unit, no database, no Nest
-testing module: `JwtService` is constructed directly)
-
-```ts
-import { JwtService } from '@nestjs/jwt';
-import { AccessTokenService } from './access-token.service.js';
-
-const SECRET = 'test-secret-that-is-at-least-32-characters-long';
-
-function buildService(secret = SECRET): { service: AccessTokenService; jwtService: JwtService } {
-  const jwtService = new JwtService({
-    secret,
-    signOptions: { algorithm: 'HS256', expiresIn: 900 },
-    verifyOptions: { algorithms: ['HS256'] },
-  });
-
-  const service = new AccessTokenService(jwtService, {
-    jwtSecret: secret,
-    accessTtlSeconds: 900,
-  });
-
-  return { service, jwtService };
-}
-
-describe('AccessTokenService', () => {
-  it('issues a token whose subject is the user id', async () => {
-    const { service } = buildService();
-
-    const issued = await service.issue('user-1');
-    const payload = await service.verify(issued.accessToken);
-
-    expect(payload.sub).toBe('user-1');
-    expect(issued.expiresIn).toBe(900);
-  });
-
-  it('rejects a token signed with a different secret', async () => {
-    const { service } = buildService();
-    const other = buildService('a-completely-different-secret-32-chars');
-
-    const issued = await other.service.issue('user-1');
-
-    await expect(service.verify(issued.accessToken)).rejects.toThrow();
-  });
-
-  it('rejects a tampered payload', async () => {
-    const { service } = buildService();
-    const issued = await service.issue('user-1');
-
-    const [header, , signature] = issued.accessToken.split('.');
-    const forgedPayload = Buffer.from(JSON.stringify({ sub: 'someone-else' })).toString(
-      'base64url',
-    );
-
-    await expect(
-      service.verify(`${header}.${forgedPayload}.${signature}`),
-    ).rejects.toThrow();
-  });
-
-  it('rejects an unsigned token claiming alg: none', async () => {
-    const { service } = buildService();
-
-    // The classic forgery. This test is the reason `algorithms` is pinned in
-    // verifyOptions; without that pin, this token is accepted.
-    const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
-    const payload = Buffer.from(JSON.stringify({ sub: 'attacker' })).toString('base64url');
-
-    await expect(service.verify(`${header}.${payload}.`)).rejects.toThrow();
-  });
-
-  it('rejects an expired token', async () => {
-    const { service, jwtService } = buildService();
-
-    const expired = await jwtService.signAsync({ sub: 'user-1' }, { expiresIn: -10 });
-
-    await expect(service.verify(expired)).rejects.toThrow();
-  });
-
-  it('rejects a validly signed token with no subject', async () => {
-    const { service, jwtService } = buildService();
-
-    const noSubject = await jwtService.signAsync({ role: 'ADMIN' });
-
-    await expect(service.verify(noSubject)).rejects.toThrow();
-  });
-});
-```
-
-Added to `backend/src/auth/password.service.spec.ts`:
-
-```ts
-  it('returns false, and still does the work, when there is no stored hash', async () => {
-    const passwords = new PasswordService();
-    await passwords.onModuleInit();
-
-    expect(await passwords.verifyAgainst(undefined, 'anything at all')).toBe(false);
-  });
-
-  it('verifies against a real stored hash', async () => {
-    const passwords = new PasswordService();
-    await passwords.onModuleInit();
-
-    const hashed = await passwords.hash(plain);
-
-    expect(await passwords.verifyAgainst(hashed, plain)).toBe(true);
-    expect(await passwords.verifyAgainst(hashed, 'wrong')).toBe(false);
-  });
-```
-
-`backend/test/auth-login.e2e-spec.ts`
-
-```ts
-import type { NestExpressApplication } from '@nestjs/platform-express';
-import request from 'supertest';
-import { DataSource } from 'typeorm';
-import { createTestApp } from './create-test-app.js';
-
-describe('Login and access tokens (e2e)', () => {
-  let app: NestExpressApplication;
-  let dataSource: DataSource;
-
-  const credentials = { email: 'someone@example.com', password: 'a-long-enough-password' };
-
-  async function registerAndLogin(): Promise<string> {
-    await request(app.getHttpServer())
-      .post('/api/v1/auth/register')
-      .send(credentials)
-      .expect(201);
-
-    const response = await request(app.getHttpServer())
-      .post('/api/v1/auth/login')
-      .send(credentials)
-      .expect(200);
-
-    return response.body.accessToken;
-  }
-
-  beforeAll(async () => {
-    app = await createTestApp();
-    dataSource = app.get(DataSource);
-  });
-
-  beforeEach(async () => {
-    await dataSource.query('TRUNCATE TABLE users CASCADE');
-  });
-
-  afterAll(async () => {
-    await app.close();
-  });
-
-  it('returns an access token and its lifetime', async () => {
-    await request(app.getHttpServer())
-      .post('/api/v1/auth/register')
-      .send(credentials)
-      .expect(201);
-
-    const response = await request(app.getHttpServer())
-      .post('/api/v1/auth/login')
-      .send(credentials)
-      .expect(200);
-
-    expect(typeof response.body.accessToken).toBe('string');
-    expect(response.body.accessToken.split('.')).toHaveLength(3);
-    expect(response.body.expiresIn).toBe(900);
-  });
-
-  it('never returns the password hash from login', async () => {
-    await request(app.getHttpServer())
-      .post('/api/v1/auth/register')
-      .send(credentials)
-      .expect(201);
-
-    const response = await request(app.getHttpServer())
-      .post('/api/v1/auth/login')
-      .send(credentials)
-      .expect(200);
-
-    expect(JSON.stringify(response.body)).not.toContain('argon2');
-  });
-
-  it('answers identically for a wrong password and an unknown account', async () => {
-    await request(app.getHttpServer())
-      .post('/api/v1/auth/register')
-      .send(credentials)
-      .expect(201);
-
-    const wrongPassword = await request(app.getHttpServer())
-      .post('/api/v1/auth/login')
-      .send({ ...credentials, password: 'a-different-password' })
-      .expect(401);
-
-    const unknownAccount = await request(app.getHttpServer())
-      .post('/api/v1/auth/login')
-      .send({ email: 'nobody@example.com', password: credentials.password })
-      .expect(401);
-
-    // Same status, same error, same message. Any difference here is an
-    // account-enumeration oracle.
-    expect(wrongPassword.body.message).toBe(unknownAccount.body.message);
-    expect(wrongPassword.body.error).toBe(unknownAccount.body.error);
-  });
-
-  it('rejects an unauthenticated request to a protected route', async () => {
-    await request(app.getHttpServer()).get('/api/v1/auth/me').expect(401);
-  });
-
-  it('rejects a malformed Authorization header', async () => {
-    const token = await registerAndLogin();
-
-    await request(app.getHttpServer())
-      .get('/api/v1/auth/me')
-      .set('Authorization', token)
-      .expect(401);
-  });
-
-  it('returns the caller identified by the token', async () => {
-    const token = await registerAndLogin();
-
-    const response = await request(app.getHttpServer())
-      .get('/api/v1/auth/me')
-      .set('Authorization', `Bearer ${token}`)
-      .expect(200);
-
-    expect(response.body).toEqual({
-      id: expect.any(String),
-      email: credentials.email,
-    });
-  });
-
-  it('rejects a tampered token', async () => {
-    const token = await registerAndLogin();
-
-    const [header, payload, signature] = token.split('.');
-    const forged = Buffer.from(JSON.stringify({ sub: 'someone-else' })).toString('base64url');
-
-    await request(app.getHttpServer())
-      .get('/api/v1/auth/me')
-      .set('Authorization', `Bearer ${header}.${forged}.${signature}`)
-      .expect(401);
-  });
-
-  it('rejects an unsigned alg: none token', async () => {
-    await registerAndLogin();
-
-    const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
-    const payload = Buffer.from(JSON.stringify({ sub: 'attacker' })).toString('base64url');
-
-    await request(app.getHttpServer())
-      .get('/api/v1/auth/me')
-      .set('Authorization', `Bearer ${header}.${payload}.`)
-      .expect(401);
-  });
-});
-```
-
-## 11. How this gets verified
-
-1. `typecheck`, `typecheck:db`, `lint` clean.
-2. `npm test` and `npm run test:e2e` green.
-3. Boot with `JWT_SECRET` deleted, and with one 8 characters long, and confirm
-   both stop the process at startup with a readable message.
-4. Manual `curl`: register, login, call `/auth/me` with the token, then with no
-   header, then with the last character of the token changed.
-5. Decode the token payload with `base64 -d` to see that it contains only
-   `sub`, `iat` and `exp`, and no email.
-
-## 12. Things to watch when applying this
-
-- **`addSelect` and `select: false`.** The login test is what proves the hash
-  actually comes back; if the query builder alias and the property name do not
-  line up, `passwordHash` is silently `undefined` and every login fails with a
-  401 that looks like a wrong password. That failure mode is worth recognising
-  because it is quiet.
-- **`expiresIn` typing.** `@types/jsonwebtoken` has tightened this over recent
-  versions. A plain number of seconds should be accepted; if the typecheck
-  disagrees, the fix is a string like `'900s'`, not a cast.
-- **`PasswordService` gains `OnModuleInit`.** Its existing unit tests construct
-  it directly with `new`, so they must call `onModuleInit()` themselves before
-  using `verifyAgainst`. Nest does it automatically in the running app.
-- **Both new e2e specs truncate `users`.** `vitest.config.e2e.ts` already sets
-  `fileParallelism: false`, so they cannot interfere with each other, but that
-  setting is now load-bearing rather than merely tidy.
+**Done and verified, 2026-08-30.** The code is not reproduced here: it lives in
+the files below. What stays is the reasoning and the record.
+
+| File | Purpose |
+| --- | --- |
+| `src/config/auth.config.ts` | `jwtSecret`, `accessTtlSeconds` |
+| `src/auth/access-token.service.ts` | Signs and verifies; payload guard |
+| `src/auth/jwt-auth.guard.ts` | Bearer extraction, verification, identity attach |
+| `src/auth/current-user-id.decorator.ts` | `@CurrentUserId()` |
+| `src/auth/authenticated-request.ts` | `AuthenticatedRequest` |
+| `src/auth/dto/login.dto.ts` | Login validation and email normalisation |
+| `src/auth/auth.service.ts` | `login`, `me` |
+| `src/auth/auth.controller.ts` | `POST /auth/login`, `GET /auth/me` |
+| `src/auth/auth.module.ts` | `JwtModule.registerAsync`, providers, exports |
+| `src/users/users.service.ts` | `findByEmailWithPasswordHash`, `findById` |
+| `src/auth/password.service.ts` | `onModuleInit` dummy hash, `verifyAgainst` |
+| `src/auth/access-token.service.spec.ts` | 6 unit tests |
+| `test/auth-login.e2e-spec.ts` | 8 end-to-end tests |
+
+New environment variables: `JWT_SECRET` (64 random characters, generated) and
+`JWT_ACCESS_TTL_SECONDS=900`. New dependency: `@nestjs/jwt` 12.0.1.
+
+## Why it is built this way
+
+**`algorithms: ['HS256']` in `verifyOptions` is the most important line in the
+slice.** Without it the verifier trusts the algorithm named in the token's own
+header, which is the classic JWT forgery: send `alg: none` and drop the
+signature, or take an RS256 setup and re-sign with HS256 using the public key as
+the shared secret. Two tests exist purely to prove that line works, one unit and
+one end-to-end. Remove the pin and both fail.
+
+**The payload carries only `sub`.** A JWT is signed, not encrypted; anyone
+holding it can base64-decode the body. Verified by decoding a live token: it
+holds `sub`, `iat` and `exp` and nothing else.
+
+**A valid signature only proves we issued it.** `AccessTokenService.verify`
+still checks the payload shape, so a token with no usable subject cannot become
+`undefined` posing as an identity later. One unit test signs `{ role: 'ADMIN' }`
+with the real secret and asserts it is rejected.
+
+**Login equalises timing, not just messages.** Identical text is not enough on
+its own: if an unknown account returns in microseconds while a wrong password
+takes 40 ms, the timing still answers "does this address have an account?". So
+when no user is found, `verifyAgainst` runs argon2 against a throwaway hash of
+identical cost, generated at boot.
+
+**The guard is the only place an identity enters a request.** Nothing downstream
+may read a user id from a body, query or header. That is what makes "never trust
+the client" structural rather than a rule to remember.
+
+**`@CurrentUserId()` throws a 500 when the guard is missing.** A forgotten
+`@UseGuards` is our wiring bug, not a client error, so it fails loudly instead of
+handing the handler `undefined` and letting an unauthenticated request be
+treated as somebody.
+
+**`LoginDto` has no `@MinLength`**, unlike register. Enforcing the policy at
+login would answer "is this even the right shape?" with a 400 instead of a 401,
+leaking the rules and separating a malformed attempt from a wrong one.
+
+**`findById` does not select the password hash**, so `GET /auth/me` cannot leak
+it even if someone later returns the entity directly by mistake. Only
+`findByEmailWithPasswordHash` pulls it, and it is named so the call site is
+obvious.
+
+## What verified it
+
+- `typecheck`, `typecheck:db`, `lint` clean. The `expiresIn` typing risk flagged
+  in the draft did not materialise: a plain number of seconds is accepted.
+- **32 unit tests** and **22 end-to-end tests** passing.
+- Boot rejected an 8 character `JWT_SECRET` and a `JWT_ACCESS_TTL_SECONDS` of
+  99999, each with a readable message and exit code 1.
+- Live flow: register, log in with a differently-cased email, decode the token
+  (`sub`, `iat`, `exp`; lifetime exactly 900 seconds), call `/auth/me` with it,
+  then without a header (401 "Missing access token"), then with the last
+  character changed (401 "Invalid access token").
+- Wrong password and unknown account returned byte-identical bodies apart from
+  the timestamp.
+- **Timing measured, not assumed**, 5 runs each: wrong password 41.1 ms,
+  unknown account 35.7 ms. Without the dummy-hash path the unknown account would
+  return in roughly 1 ms, so the signal an attacker needs is gone. The residual
+  gap is the real row fetch on the found-user path; it sits inside network noise
+  rather than being a clean 40x tell.
+
+## Carried into slice 3
+
+- The refresh token, its cookie, and logout. Until then a session dies on page
+  reload, which is expected: the refresh token is what restores it.
+- `JwtAuthGuard` and `AccessTokenService` are exported from `AuthModule` because
+  Phase 2 and Phase 3 modules will protect their own routes with them.
+- The frontend still only calls `/health`. A login form waits until slice 3,
+  when a session can actually survive a reload.
 
 # Slice 3 — Refresh, rotation, reuse detection
 
-Not started.
+**Done and verified, 2026-08-30.** Written straight into the source rather than
+drafted here first. The code is not reproduced below; this is the reasoning and
+the record.
+
+| File | Purpose |
+| --- | --- |
+| `db/migrations/20260830171456_create_refresh_tokens.cjs` | The `refresh_tokens` table |
+| `src/auth/refresh-token.entity.ts` | First entity relationship: `@ManyToOne` to `User` |
+| `src/auth/refresh-token.service.ts` | Issue, rotate, revoke family. First transaction |
+| `src/auth/refresh-cookie.ts` | Cookie set/clear/read, and its attributes |
+| `src/auth/auth.service.ts` | `login` now issues a session; `refresh` added |
+| `src/auth/auth.controller.ts` | `POST /auth/refresh` |
+| `src/app.setup.ts` | `cookie-parser`, so `request.cookies` exists |
+| `test/auth-refresh.e2e-spec.ts` | 10 end-to-end tests, shared with slice 4 |
+
+New environment variable: `REFRESH_TOKEN_TTL_DAYS=7`. New dependency:
+`cookie-parser` and its types.
+
+## Why it is built this way
+
+**The refresh token is opaque, and hashed with SHA-256 at rest.** Not a JWT,
+because a JWT validates itself and the entire point of this credential is that a
+row we control decides whether it is still valid. Hashed, because a database
+leak should not hand over usable sessions. SHA-256 rather than argon2 because
+slow hashing exists to compensate for low entropy, and 32 random bytes have
+none of that problem. Verified: the stored value is 64 hex characters and does
+not contain the token.
+
+**The rejection is thrown outside the transaction.** This is the subtle part. On
+reuse we revoke the entire family and then reject, so if the rejection were
+thrown from inside `rotate`'s transaction, the rollback would undo the very
+revocation that detection exists to perform. `rotate` therefore returns a
+`RotationOutcome` discriminated union and `AuthService.refresh` throws after the
+transaction has committed. An end-to-end test pins this by asserting that the
+*currently valid* token is also dead after a replay, which only holds if the
+revocation persisted.
+
+**`SELECT ... FOR UPDATE` on the presented token.** Without it, two concurrent
+refreshes of the same token could both read it as unused and both rotate,
+defeating detection. `lock: { mode: 'pessimistic_write' }` serialises them.
+Phase 4 revisits this properly and compares it against the atomic conditional
+update.
+
+**One nullable `revoked_at` covers both states**, rotation-consumed and
+explicitly revoked, which keeps the state machine small. `family_id` groups a
+lineage so it can die in one statement.
+
+**Cookie attributes:** `HttpOnly` so script cannot read it, `Secure`,
+`SameSite=Strict` as the CSRF defence, and `Path=/api/v1/auth`. The path is
+`/auth` rather than `/auth/refresh` because logout needs the cookie too; it is
+still kept off every other API call. All four asserted in a test.
+
+## The bug this slice produced
+
+The first implementation used a lock-free atomic claim:
+
+```
+UPDATE refresh_tokens SET revoked_at = now()
+ WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > now()
+RETURNING user_id, family_id
+```
+
+Every refresh returned 401, and the token was revoked anyway. The cause is in
+TypeORM's Postgres driver:
+
+```js
+case "DELETE":
+case "UPDATE":
+    result.raw = [raw.rows, raw.rowCount];
+    break;
+default:
+    result.raw = raw.rows;
+```
+
+For `UPDATE ... RETURNING`, `manager.query()` returns a **`[rows, rowCount]`
+tuple**, not the rows array. So `claimed.length` was 2, never 1, the code fell
+through to the "why did that fail?" branch, found the row it had itself just
+revoked, and classified its own successful claim as a replay.
+
+`EntityManager.query<T>(query, parameters?)` does not even expose the
+`useStructuredResult` flag that would return `.records`. Rather than depend on a
+version-specific tuple shape, the implementation moved to the pessimistic lock
+above, which is also more readable and exercises the repository pattern the
+spec asks for. Worth remembering generally: **a raw `query()` return shape is
+driver-specific, and an assumption about it can fail silently in the direction
+of "looks like an attack".**
+
+## What verified it
+
+- `\d refresh_tokens`: uuid primary key, `user_id` foreign key to `users` with
+  `ON DELETE CASCADE`, unique `refresh_tokens_token_hash_unique`, indexes on
+  `family_id` and `user_id`, both timestamps `timestamptz`.
+- `db:down` then `db:up`: batch 2 reverses and reapplies cleanly.
+- Live sequence, printed end to end: login gives token A; refresh with A gives
+  B; refresh with B gives C; **replaying A returns 401 and C dies with it**. The
+  database then showed all three tokens sharing one `family_id`, all revoked.
+- Token stored as 64 hex characters, never the plaintext.
 
 # Slice 4 — Logout and hardening
 
-Not started.
+**Done and verified, 2026-08-30.** Small enough that it shares
+`test/auth-refresh.e2e-spec.ts` with slice 3.
+
+| File | Purpose |
+| --- | --- |
+| `src/auth/auth.service.ts` | `logout` revokes the family |
+| `src/auth/auth.controller.ts` | `POST /auth/logout` |
+| `src/auth/refresh-cookie.ts` | `clearRefreshCookie` |
+
+## Why it is built this way
+
+**Logout revokes the whole family, not just the presented token.** Otherwise a
+stolen descendant of the same login would survive the user logging out.
+
+**It is idempotent and returns 204 either way.** No cookie, unknown token,
+already logged out: all the same answer. A logout that reports whether it found
+a session leaks whether that session existed.
+
+**It clears the cookie with the same attributes it was set with.** A browser
+matches on name, path and domain; clearing with a different path silently leaves
+the cookie in place.
+
+## The tradeoff this slice makes explicit
+
+There is a test named *"an access token issued before logout still works until
+it expires"*, and it asserts a **200**. That is not a defect, it is the design
+being honest with itself. The access token is stateless and unrevocable; logout
+kills the ability to obtain new ones, and the outstanding one dies on its own
+within 15 minutes. Writing it as a passing test means the window is documented
+and measured rather than assumed away, and if a future phase adds a denylist
+(Redis, Phase 5) this test is what will change.
+
+## What verified it
+
+- Logout returns 204, clears the cookie (`Expires=Thu, 01 Jan 1970`), and the
+  refresh token stops working immediately afterwards.
+- Logout with no cookie at all also returns 204.
+- **32 unit tests** and **32 end-to-end tests** passing; `typecheck`,
+  `typecheck:db` and `lint` clean.
+
+# Phase 1 complete
+
+All four slices are done. What exists now: registration, login, a protected
+route, refresh with rotation and reuse detection, and logout.
+
+Still open, deliberately:
+
+- **The frontend has no login form.** It still only calls `/health`. The thin
+  frontend rule means it exists to exercise API flows, and Phase 2 is where a
+  real flow with authorization becomes worth wiring up.
+- **Rate limiting on login** waits for Redis in Phase 5, because an in-memory
+  limiter stops meaning anything once there is more than one instance.
+- **`users.role`** arrives in Phase 2, with a genuine `ALTER TABLE` migration.
+- **The access token cannot be revoked** for up to 15 minutes. Accepted, tested,
+  and revisited only if a denylist becomes necessary.

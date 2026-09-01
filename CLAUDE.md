@@ -38,6 +38,10 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
 - Never bypass validation, authentication, authorization, transactions, or error handling.
 - Do not refactor unrelated code. Inspect existing code before modifying it.
 - Prefer simple, explicit solutions. Every dependency must solve a concrete problem.
+- **Keep code comments short.** The owner reads code faster than prose, and long comment blocks get
+  in the way. One line, only where the code genuinely cannot say it itself (a pinned security
+  option, a non-obvious ordering constraint). The reasoning, tradeoffs and attack descriptions
+  belong in `docs/PHASE_<n>.md` next to the code block, not in the source file.
 - Do not jump ahead to future phases or pull in later-phase infrastructure.
 - Everything must be free. No paid services. VPS choice is discussed at Phase 12.
 
@@ -274,19 +278,34 @@ Two bugs were found and fixed during verification, both worth remembering:
 the missing leading slash on the global prefix (unmatched routes returned Express HTML), and
 `http-errors` failures from Express middleware being reported as 500 instead of 413/400.
 
-### PHASE 1 — in progress (started 2026-08-30)
+### PHASE 1 — complete (2026-08-30)
 
-Authentication and database fundamentals. Planned and tracked in `docs/PHASE_1.md`, which holds the
-design reasoning, the schema, the endpoint contracts and the slice breakdown.
+Authentication and database fundamentals. Reasoning and the slice-by-slice record are in
+`docs/PHASE_1.md`.
 
-Work is cut into vertical slices, not layers: each one ends in something runnable and testable.
+Delivered and verified: registration with argon2id; login with an HS256 access token; a
+hand-written `JwtAuthGuard` and `@CurrentUserId()`; refresh with rotation, reuse detection and
+family revocation; logout. Two migrations (`users`, `refresh_tokens`), the first entity
+relationship, and the first transaction. 32 unit tests and 32 e2e tests green.
 
-- **Slice 0, design brief:** written, awaiting approval. Three open items are listed at the end of
-  it (whether register returns tokens, whether a 409 on duplicate email is acceptable given the
-  enumeration leak, and whether login rate limiting waits for Redis in Phase 5).
-- Slice 1, users and registration. Slice 2, login and access tokens. Slice 3, refresh with rotation
-  and reuse detection. Slice 4, logout and hardening.
+Three things worth carrying forward:
+- **A raw `query()` return shape is driver-specific.** TypeORM's Postgres driver returns
+  `[rows, rowCount]` for `UPDATE ... RETURNING`, not the rows array, and
+  `EntityManager.query<T>()` does not expose the `useStructuredResult` flag that would give
+  `.records`. An assumption about it failed silently in the direction of "looks like an attack".
+- **A rejection that must persist state has to be thrown outside its transaction.** Reuse detection
+  revokes the token family and then rejects; throwing from inside the transaction would roll back
+  the revocation.
+- **Login equalises timing, not just messages.** Measured: 41 ms for a wrong password against 36 ms
+  for an unknown account. Without the dummy-hash path the unknown account returns in ~1 ms, which
+  is a clean account-enumeration oracle.
 
-Phase 1 creates the first real Knex migration, the first TypeORM entities, the first relationship
-and the first transaction, which is where the TypeORM 1.x differences and the ESM import convention
-will actually start to bite. Write the migration first, then the entity.
+Deliberately still open: no login form on the frontend (Phase 2), no rate limiting until Redis in
+Phase 5, `users.role` in Phase 2 via `ALTER TABLE`, and the access token stays unrevocable for up
+to 15 minutes.
+
+### PHASE 2 — next
+
+Authorization and resource ownership. Roles, RBAC, ownership checks, guards and decorators, and the
+IDOR/BOLA protections the spec calls out. Resolve the open question in this file about user to
+organization cardinality before modelling anything.

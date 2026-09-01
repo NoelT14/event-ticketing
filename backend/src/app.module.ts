@@ -9,6 +9,7 @@ import { databaseConfig } from './config/database.config.js';
 import { validateEnv } from './config/env.validation.js';
 import { DatabaseModule } from './database/database.module.js';
 import { HealthModule } from './health/health.module.js';
+import { authConfig } from './config/auth.config.js';
 
 @Module({
   imports: [
@@ -23,7 +24,7 @@ import { HealthModule } from './health/health.module.js';
       // its variables injected and reads no file at all.
       envFilePath: '../.env',
 
-      load: [appConfig, databaseConfig],
+      load: [appConfig, databaseConfig, authConfig],
       validate: validateEnv,
     }),
     DatabaseModule,
@@ -64,4 +65,4 @@ import { HealthModule } from './health/health.module.js';
     },
   ],
 })
-export class AppModule { }
+export class AppModule {}
