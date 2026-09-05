@@ -41,6 +41,7 @@ describe('POST /auth/register (e2e)', () => {
       id: expect.any(String),
       email: 'someone@example.com',
       role: 'USER',
+      organizationId: null,
     });
     // Proves the database-side gen_random_uuid() default round-trips back
     // through TypeORM rather than arriving as undefined.

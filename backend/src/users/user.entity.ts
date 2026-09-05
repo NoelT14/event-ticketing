@@ -35,11 +35,10 @@ export class User {
   @Column({ type: 'text', default: Role.User })
   role: Role;
 
-
   @Column({ type: 'uuid', name: 'organization_id', nullable: true })
-  organizationId: string;
+  organizationId: string | null;
 
-  @ManyToOne(() => Organization, { onDelete: "RESTRICT", nullable: true })
+  @ManyToOne(() => Organization, { onDelete: 'RESTRICT', nullable: true })
   @JoinColumn({ name: 'organization_id' })
   organization: Organization | null;
 }

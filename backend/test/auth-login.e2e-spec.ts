@@ -114,6 +114,7 @@ describe('Login and access tokens (e2e)', () => {
       id: expect.any(String),
       email: credentials.email,
       role: 'USER',
+      organizationId: null,
     });
   });
 

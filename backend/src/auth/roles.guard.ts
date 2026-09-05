@@ -1,21 +1,23 @@
-import { CanActivate, ExecutionContext, ForbiddenException, Injectable, InternalServerErrorException, UnauthorizedException } from "@nestjs/common";
-import { Reflector } from "@nestjs/core";
-import { Observable } from "rxjs";
-import { UsersService } from "../users/users.service.js";
-import { ROLES_METADATA_KEY } from "./roles.decorator.js";
-import { Role } from "../users/role.js";
-import { AuthenticatedRequest } from "./authenticated-request.js";
-
+import {
+    type CanActivate,
+    type ExecutionContext,
+    ForbiddenException,
+    Injectable,
+    InternalServerErrorException,
+    UnauthorizedException,
+} from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { Role } from '../users/role.js';
+import { UsersService } from '../users/users.service.js';
+import type { AuthenticatedRequest } from './authenticated-request.js';
+import { ROLES_METADATA_KEY } from './roles.decorator.js';
 
 @Injectable()
 export class RolesGuard implements CanActivate {
-
     constructor(
         private readonly reflector: Reflector,
         private readonly usersService: UsersService,
-    ) {
-
-    }
+    ) { }
 
     async canActivate(context: ExecutionContext): Promise<boolean> {
         const required = this.reflector.getAllAndOverride<Role[] | undefined>(
@@ -32,7 +34,9 @@ export class RolesGuard implements CanActivate {
 
         // Only reachable if JwtAuthGuard did not run first.
         if (userId === undefined) {
-            throw new InternalServerErrorException('RolesGuard requires JwtAuthGuard');
+            throw new InternalServerErrorException(
+                'RolesGuard requires JwtAuthGuard',
+            );
         }
 
         const user = await this.usersService.findById(userId);
@@ -45,6 +49,7 @@ export class RolesGuard implements CanActivate {
             throw new ForbiddenException('Insufficient role');
         }
 
+        // Published so ownership checks do not have to load the same user again.
         request.authenticatedUser = {
             id: user.id,
             role: user.role,
