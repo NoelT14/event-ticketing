@@ -1,5 +1,6 @@
 import { Transform } from 'class-transformer';
 import { IsEmail, IsString, MaxLength } from 'class-validator';
+import { MAX_PASSWORD_LENGTH } from '../password-policy.js';
 
 export class LoginDto {
   @Transform(({ value }) =>
@@ -11,6 +12,6 @@ export class LoginDto {
 
   // No MinLength, unlike register: login must not reveal the password policy.
   @IsString()
-  @MaxLength(128)
+  @MaxLength(MAX_PASSWORD_LENGTH)
   password: string;
 }

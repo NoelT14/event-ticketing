@@ -24,7 +24,8 @@
     "db:make": "knex --knexfile knexfile.cjs migrate:make -x cjs",
     "db:up": "knex --knexfile knexfile.cjs migrate:latest",
     "db:down": "knex --knexfile knexfile.cjs migrate:rollback",
-    "db:status": "knex --knexfile knexfile.cjs migrate:status"
+    "db:status": "knex --knexfile knexfile.cjs migrate:status",
+    "seed:admin": "node dist/scripts/seed-admin.js"
   },
   "dependencies": {
     "@nestjs/common": "^12.0.1",

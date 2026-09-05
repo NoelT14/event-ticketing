@@ -113,7 +113,37 @@ describe('Login and access tokens (e2e)', () => {
     expect(response.body).toEqual({
       id: expect.any(String),
       email: credentials.email,
+      role: 'USER',
     });
+  });
+
+  it('reports the role from the database, not from the token', async () => {
+    const token = await registerAndLogin();
+
+    await dataSource.query(`UPDATE users SET role = 'ADMIN' WHERE email = $1`, [
+      credentials.email,
+    ]);
+
+    const response = await request(app.getHttpServer())
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+
+    // The token was minted while this user was still a USER. Reading ADMIN
+    // back proves authorization data is looked up per request, not carried in
+    // the token, so a promotion or demotion takes effect immediately.
+    expect(response.body.role).toBe('ADMIN');
+  });
+
+  it('lets the database refuse a role it does not recognise', async () => {
+    await register();
+
+    // Bypasses the API entirely: this is the CHECK constraint, not validation.
+    await expect(
+      dataSource.query(`UPDATE users SET role = 'WIZARD' WHERE email = $1`, [
+        credentials.email,
+      ]),
+    ).rejects.toThrow();
   });
 
   it('rejects a tampered token', async () => {

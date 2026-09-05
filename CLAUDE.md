@@ -11,7 +11,8 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
    database, architecture, and operations tracks). Read the section for the current phase before
    starting it.
 3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
-   and the slice-by-slice plan. `docs/PHASE_1.md` is the current one.
+   and the slice-by-slice plan. `docs/PHASE_2.md` is the current one; `docs/PHASE_1.md` is the
+   completed record.
 
 ### Amendments to the spec (agreed 2026-08-29)
 
@@ -160,7 +161,7 @@ the 0.3 footgun where `findOne({ where: { id: undefined } })` silently returned 
 - **Knex is a CLI-only migration tool**, never a runtime dependency of the Nest app. Migrations are
   **plain JavaScript (CommonJS)** in `backend/db/migrations/` with `// @ts-check` and JSDoc typing
   (`/** @param {import('knex').Knex} knex */`). Chosen over TS migrations because there is no build
-  step, and the same files run unchanged from the CLI, from Jest/Testcontainers, and inside a
+  step, and the same files run unchanged from the CLI, from Vitest/Testcontainers, and inside a
   production image. `backend/tsconfig.db.json` (`allowJs` + `checkJs`) plus `npm run typecheck:db`
   makes `// @ts-check` real, since `tsc` otherwise ignores `.js`. `backend/knexfile.cjs` reads the
   same root `.env`.
@@ -209,6 +210,10 @@ modules**: seven `@Module({})` files with nothing in them are dead code.
 
 Later phases create their own: `auth` + `users` (Phase 1); `organizations`, `events`,
 `ticket-types`, `reservations` (Phase 3); `payments` with the credits ledger (Phase 3).
+
+**Feature modules sit directly under `src/`**, alongside `health`, not in a `src/modules/`
+subfolder. That is what the Nest CLI generates and it matches the existing layout. Revisit only if
+the top level gets noisy in Phase 3.
 
 Dependency direction: feature modules depend on `common`/`config`/`database`, never the reverse.
 `auth` depends on `users`. `reservations` depends on `events`/`ticket-types` and `payments`.
@@ -304,8 +309,33 @@ Deliberately still open: no login form on the frontend (Phase 2), no rate limiti
 Phase 5, `users.role` in Phase 2 via `ALTER TABLE`, and the access token stays unrevocable for up
 to 15 minutes.
 
-### PHASE 2 — next
+### PHASE 2 — in progress (started 2026-08-30)
 
-Authorization and resource ownership. Roles, RBAC, ownership checks, guards and decorators, and the
-IDOR/BOLA protections the spec calls out. Resolve the open question in this file about user to
-organization cardinality before modelling anything.
+Authorization and resource ownership. Design brief written in `docs/PHASE_2.md`; **no code yet, and
+blocked**. Five questions in section 11 of that document have to be answered before the slice plan
+can be finalised, because answering them wrong means inventing business rules.
+
+**Slice 1 done (2026-09-05):** `users.role` via `ALTER TABLE` with a `CHECK` constraint, the `Role`
+enum, `role` on every user response, and `npm run seed:admin` for the first admin. 33 unit and 34
+e2e tests green. Two findings recorded in `docs/PHASE_2.md`: the configured `ADMIN_PASSWORD` was
+shorter than `RegisterDto` allows, so the password policy now lives in one place
+(`src/auth/password-policy.ts`) used by both the DTO and the script; and rolling this migration back
+is **destructive**, because `down` drops the column, so `seed:admin` must be re-run afterwards.
+
+Decisions confirmed by the owner on 2026-08-30, now locked:
+- **Role and organization are looked up per request, not carried in the JWT.** Phase 1 accepted a
+  15-minute stale *session*; a 15-minute stale *authorization* is a privilege-escalation window,
+  which is a materially worse trade. Cost is one primary-key lookup, and caching it is a Phase 5
+  problem once it is measurable.
+- **`RolesGuard` earns its place; `PermissionsGuard` does not, yet.** With three fixed roles a
+  permission layer is a mapping table with one entry per role. Revisit if organizations ever need
+  custom roles.
+- **Ownership is not a guard.** A guard would load the resource, then the handler loads it again:
+  two queries and a check-then-act gap. Instead the authorization becomes part of the query the
+  service already runs (`WHERE id = :id AND organization_id = :callerOrgId`). One query, no gap,
+  and no unscoped query exists for a future code path to forget to guard.
+- **404, not 403, for objects the caller may not see.** A 403 confirms the object exists.
+- **`users.role` as `text` + `CHECK`, `NOT NULL DEFAULT 'USER'`**, so the `ALTER TABLE` works
+  against existing rows with no backfill.
+- **Phase 2 builds the mechanism and applies it only to resources that exist today.** Authorization
+  rules for events, ticket types and reservations belong to Phase 3, where those entities are born.

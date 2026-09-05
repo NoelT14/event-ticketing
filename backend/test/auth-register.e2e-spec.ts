@@ -31,7 +31,7 @@ describe('POST /auth/register (e2e)', () => {
     await app.close();
   });
 
-  it('creates the account and returns only id and email', async () => {
+  it('creates the account and returns only id, email and role', async () => {
     const response = await request(app.getHttpServer())
       .post('/api/v1/auth/register')
       .send(validBody)
@@ -40,6 +40,7 @@ describe('POST /auth/register (e2e)', () => {
     expect(response.body).toEqual({
       id: expect.any(String),
       email: 'someone@example.com',
+      role: 'USER',
     });
     // Proves the database-side gen_random_uuid() default round-trips back
     // through TypeORM rather than arriving as undefined.

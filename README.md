@@ -6,10 +6,14 @@ under concurrent load; everything else exists to support that.
 
 Built as a **modular monolith**. Phases are defined in
 [`docs/PROJECT_SPEC.md`](docs/PROJECT_SPEC.md); the working agreement, locked
-decisions and current phase live in [`CLAUDE.md`](CLAUDE.md).
+decisions and current phase live in [`CLAUDE.md`](CLAUDE.md). Per-phase design
+reasoning lives in `docs/PHASE_<n>.md`.
 
-**Status: Phase 0 complete** (project setup). No authentication or business
-features yet.
+**Status: Phase 2 in progress.** Authentication works end to end: registration,
+login, a protected route, refresh with rotation and reuse detection, and logout.
+Users now carry a role (`USER`, `ORGANIZER`, `ADMIN`), reported by `/auth/me` and
+looked up per request rather than carried in the token. Role enforcement and
+organizations are next. No events or tickets yet (Phase 3).
 
 ## Stack
 
@@ -20,6 +24,7 @@ features yet.
 | Database | PostgreSQL 17 |
 | ORM | TypeORM 1.x (entities and queries) |
 | Migrations | Knex (CLI only, CommonJS) |
+| Auth | `@nestjs/jwt` (HS256), argon2id via `@node-rs/argon2` |
 | Frontend | Vite 8, React 19, TypeScript |
 | Tests | Vitest, Supertest, `@nestjs/testing` |
 | Lint | oxlint |
@@ -39,17 +44,26 @@ host until Phase 10.
 ## First-time setup
 
 ```bash
-cp .env.example .env      # then edit POSTGRES_PASSWORD
+cp .env.example .env
+```
+
+Then edit `.env`: set `POSTGRES_PASSWORD`, and generate a `JWT_SECRET` with
+
+```bash
+node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"
+```
+
+The app refuses to start if `JWT_SECRET` is shorter than 32 characters.
+
+```bash
 docker compose up -d      # starts PostgreSQL, waits until healthy
 
 cd backend && npm install
-npm run db:up             # creates the knex bookkeeping tables
+npm run db:up             # applies all migrations
 cd ../frontend && npm install
 ```
 
 ## Running
-
-Three terminals, or two plus a detached container:
 
 ```bash
 docker compose up -d                 # PostgreSQL
@@ -60,13 +74,32 @@ cd frontend && npm run dev           # UI  on http://localhost:5173
 ```
 
 Open <http://localhost:5173>. The page calls `/api/v1/health` and reports
-whether the API and database are reachable.
+whether the API and database are reachable. There is no login form yet; the
+frontend exists to exercise API flows, and Phase 2 is where an authorized flow
+becomes worth wiring up.
 
 The frontend only ever uses **relative** API paths. The Vite dev server proxies
 `/api` to the backend, so the browser sees a single origin in development,
 exactly as Nginx will provide in production. That is why the API configures no
 CORS: there is no cross-origin request to permit, and CORS only ever relaxes the
 browser's same-origin policy.
+
+## API
+
+All routes are under `/api/v1`.
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/health` | none | Liveness plus database connectivity |
+| `POST` | `/auth/register` | none | Create an account. `201`, or `409` if the email is taken |
+| `POST` | `/auth/login` | none | `200` with `{ accessToken, expiresIn }`, plus the refresh cookie |
+| `POST` | `/auth/refresh` | refresh cookie | Rotate the refresh token, return a new access token |
+| `POST` | `/auth/logout` | refresh cookie | `204`. Revokes the token family, clears the cookie |
+| `GET` | `/auth/me` | `Authorization: Bearer` | The caller's own `{ id, email, role }` |
+
+The access token is returned in the body and belongs in memory on the client.
+The refresh token is an opaque value in an `HttpOnly`, `Secure`,
+`SameSite=Strict` cookie scoped to `/api/v1/auth`.
 
 ## Commands
 
@@ -76,8 +109,8 @@ Run from `backend/`:
 | --- | --- |
 | `npm run start:dev` | API with watch mode |
 | `npm run build` | Compile to `dist/` |
-| `npm test` | Unit tests |
-| `npm run test:e2e` | End-to-end tests (needs Postgres running) |
+| `npm test` | Unit tests (33) |
+| `npm run test:e2e` | End-to-end tests (34). **Needs Postgres running** |
 | `npm run lint` | oxlint |
 | `npm run typecheck` | Type-check the app |
 | `npm run typecheck:db` | Type-check `knexfile.cjs` and the migrations |
@@ -85,6 +118,7 @@ Run from `backend/`:
 | `npm run db:up` | Apply pending migrations |
 | `npm run db:down` | Roll back the last batch |
 | `npm run db:status` | Show applied and pending migrations |
+| `npm run seed:admin` | Create or promote the first ADMIN. **Needs `npm run build` first** |
 
 Run from `frontend/`: `npm run dev`, `npm run build`, `npm run lint`.
 
@@ -93,6 +127,15 @@ Run from `frontend/`: `npm run dev`, `npm run build`, `npm run lint`.
 so a direct `npx knex migrate:make name` fails with "Failed to resolve config
 file". The scripts pass `--knexfile knexfile.cjs`, which is what makes it work.
 
+**The e2e suite truncates the `users` table**, which cascades to
+`refresh_tokens`. It points at the local development database via `.env`. Do not
+aim it at anything you care about. Phase 9 removes the hazard by giving each run
+its own throwaway database through Testcontainers.
+
+If the database is unreachable, the e2e run reports every test as *skipped*
+rather than failed. The real signals are the `Test Files ... failed` line and a
+non-zero exit code, so CI cannot mistake it for a pass.
+
 ## Layout
 
 ```
@@ -100,17 +143,22 @@ file". The scripts pass `--knexfile knexfile.cjs`, which is what makes it work.
 ├── compose.yaml            dev infrastructure (PostgreSQL only for now)
 ├── .env                    single source of truth, read by Compose AND backend
 ├── docs/PROJECT_SPEC.md    the full phase plan
+├── docs/PHASE_1.md         Phase 1 design reasoning and record
+├── docs/PHASE_2.md         Phase 2, in progress
 ├── CLAUDE.md               working agreement and locked decisions
 ├── backend/
 │   ├── knexfile.cjs        migration tooling config
 │   ├── db/migrations/      Knex migrations (.cjs)
 │   ├── test/               end-to-end tests
 │   └── src/
-│       ├── config/         env validation and namespaced config
-│       ├── database/       TypeORM wiring, naming strategy
+│       ├── config/         env validation, namespaced config slices
+│       ├── database/       TypeORM wiring, naming strategy, pg error helpers
 │       ├── common/         error envelope, validation helpers
 │       ├── health/         GET /api/v1/health
-│       ├── app.setup.ts    prefix, body limits, shutdown hooks
+│       ├── users/          User entity, Role, UsersService
+│       ├── auth/           registration, login, tokens, guard, cookie
+│       ├── scripts/        seed-admin
+│       ├── app.setup.ts    prefix, body limits, cookie parser, shutdown hooks
 │       └── main.ts
 └── frontend/
     └── src/
@@ -118,9 +166,9 @@ file". The scripts pass `--knexfile knexfile.cjs`, which is what makes it work.
         └── App.tsx
 ```
 
-Feature modules (`auth`, `users`, `organizations`, `events`, `ticket-types`,
-`reservations`, `payments`) are created in the phase that needs them, not up
-front.
+Feature modules sit directly under `src/`, alongside `health`. Remaining ones
+(`organizations`, `events`, `ticket-types`, `reservations`, `payments`) are
+created in the phase that needs them, not up front.
 
 ## Notes worth knowing
 
@@ -137,9 +185,22 @@ config file, which is why every `db:*` script passes `--knexfile knexfile.cjs`.
 annotations.
 
 **The API is ESM.** Relative imports carry a `.js` extension even though the
-file on disk is `.ts` (`import { AppService } from './app.service.js'`). That is
-the Node ESM convention that NestJS 12 scaffolds with; the extension refers to
-the compiled output.
+file on disk is `.ts` (`import { AuthService } from './auth.service.js'`). That
+is the Node ESM convention NestJS 12 scaffolds with; the extension refers to the
+compiled output.
+
+**Passwords are argon2id**, at the OWASP baseline (19 MiB, 2 iterations, 1
+thread). Refresh tokens are hashed with SHA-256 instead, because slow hashing
+exists to compensate for low entropy and 32 random bytes have none of that
+problem.
+
+**Login answers identically for a wrong password and an unknown account**, in
+both message and duration. Same text with different timing would still let an
+attacker enumerate registered addresses.
+
+**A replayed refresh token revokes its whole family.** Rotation alone does not
+prevent theft; presenting an already-consumed token proves two parties hold it,
+so every token descended from that login is revoked at once.
 
 **Every error leaves the API in one shape:**
 
@@ -174,3 +235,7 @@ is not.
 | `PORT` | API port |
 | `DB_POOL_MAX` | TypeORM connection pool size |
 | `DB_LOGGING` | `true` logs every SQL query |
+| `JWT_SECRET` | Access token signing key. Minimum 32 characters |
+| `JWT_ACCESS_TTL_SECONDS` | Access token lifetime. 60 to 3600, default 900 |
+| `REFRESH_TOKEN_TTL_DAYS` | Refresh token lifetime. 1 to 90, default 7 |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Seed script only. Not read by the API, and not validated at boot |
