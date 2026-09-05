@@ -5,8 +5,9 @@ export interface UserResponse {
   id: string;
   email: string;
   role: Role;
+  organizationId: string | null
 }
 
 export function toUserResponse(user: User): UserResponse {
-  return { id: user.id, email: user.email, role: user.role };
+  return { id: user.id, email: user.email, role: user.role, organizationId: user.organizationId };
 }

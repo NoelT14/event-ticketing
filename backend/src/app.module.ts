@@ -10,6 +10,7 @@ import { validateEnv } from './config/env.validation.js';
 import { DatabaseModule } from './database/database.module.js';
 import { HealthModule } from './health/health.module.js';
 import { authConfig } from './config/auth.config.js';
+import { OrganizationModule } from './organization/organization.module.js';
 
 @Module({
   imports: [
@@ -31,6 +32,7 @@ import { authConfig } from './config/auth.config.js';
     HealthModule,
     // UsersModule arrives through AuthModule
     AuthModule,
+    OrganizationModule,
   ],
   providers: [
     {

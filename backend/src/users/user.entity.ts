@@ -2,10 +2,13 @@ import {
   Column,
   CreateDateColumn,
   Entity,
+  JoinColumn,
+  ManyToOne,
   PrimaryGeneratedColumn,
   UpdateDateColumn,
 } from 'typeorm';
 import { Role } from './role.js';
+import { Organization } from '../organization/organization.entity.js';
 
 @Entity('users')
 export class User {
@@ -31,4 +34,12 @@ export class User {
 
   @Column({ type: 'text', default: Role.User })
   role: Role;
+
+
+  @Column({ type: 'uuid', name: 'organization_id', nullable: true })
+  organizationId: string;
+
+  @ManyToOne(() => Organization, { onDelete: "RESTRICT", nullable: true })
+  @JoinColumn({ name: 'organization_id' })
+  organization: Organization | null;
 }

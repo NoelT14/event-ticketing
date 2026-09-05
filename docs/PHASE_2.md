@@ -14,7 +14,7 @@ rather than assumed.
 | --- | --- | --- | --- |
 | 0 | Design brief | Concepts, decisions, schema, endpoints | **approved** |
 | 1 | Roles and the first admin | `ALTER TABLE users`, `Role`, seed script, role on `/auth/me` | done |
-| 2 | Organizations and RBAC | `organizations`, `users.organization_id`, `@Roles`, `RolesGuard` | not started |
+| 2 | Organizations and RBAC | `organizations`, `users.organization_id`, `@Roles`, `RolesGuard` | **drafted, awaiting review** |
 | 3 | Ownership and IDOR/BOLA | Scoped queries, 404-not-403, negative security tests | not started |
 
 ---
@@ -477,3 +477,585 @@ Phase 1's, where `down` only dropped tables that `up` had created. Re-run
   **together**, because migration 4 adds
   `CHECK (role <> 'ORGANIZER' OR organization_id IS NOT NULL)`. A bare
   `setRole(id, ORGANIZER)` will violate it, which is the constraint doing its job.
+
+
+---
+
+# Slice 2 — Organizations and RBAC
+
+**Drafted, awaiting review.** Nothing below is in the project yet.
+
+## What ships
+
+- Migration 4: `organizations`, `users.organization_id`, and the constraint that
+  an `ORGANIZER` always has one.
+- The `Organization` entity, and the first relation on `User`.
+- `@Roles(...)` and `RolesGuard`: the metadata decorator and the guard that
+  reads it.
+- `@CurrentUser()`, giving handlers the caller's role and organization.
+- `POST /organizations` and `POST /organizations/:id/organizers`, both `ADMIN`.
+- `organizationId` on every user response.
+
+**Correction to the slice plan in section 15.** It said "the three `ADMIN`
+endpoints". There are only two that are purely role-gated. `GET` and
+`PATCH /organizations/:id` are allowed for a member as well as an `ADMIN`, so
+they need ownership scoping and belong in slice 3 with the rest of it.
+
+Runnable end state: an admin creates an organization and promotes a user to
+organize it; a plain `USER` gets `403` from both endpoints.
+
+## Suggested order
+
+1. Migration 4
+2. `src/organizations/organization.entity.ts`, then the link on `User`
+3. `organizationId` on `UserResponse`, and the three tests it breaks
+4. `src/auth/roles.decorator.ts`, `src/auth/roles.guard.ts`, `@CurrentUser()`
+5. `src/organizations/*` service, DTOs, controller, module
+6. `AppModule` imports `OrganizationsModule`
+
+## 1. Migration 4
+
+`npm run db:make create_organizations`
+
+```js
+// @ts-check
+'use strict';
+
+/** @param {import('knex').Knex} knex */
+exports.up = async (knex) => {
+  await knex.schema.createTable('organizations', (table) => {
+    table.uuid('id').primary().defaultTo(knex.raw('gen_random_uuid()'));
+
+    table.text('name').notNullable();
+    table.unique(['name'], { indexName: 'organizations_name_unique' });
+
+    table.timestamp('created_at', { useTz: true }).notNullable().defaultTo(knex.fn.now());
+    table.timestamp('updated_at', { useTz: true }).notNullable().defaultTo(knex.fn.now());
+  });
+
+  await knex.schema.alterTable('users', (table) => {
+    table
+      .uuid('organization_id')
+      .nullable()
+      .references('id')
+      .inTable('organizations')
+      .onDelete('RESTRICT');
+
+    table.index(['organization_id'], 'users_organization_id_index');
+  });
+
+  // Raw SQL: the business rule reads better written out, and the constraint
+  // needs a name we choose so the service can recognise it.
+  await knex.raw(`
+    ALTER TABLE users
+      ADD CONSTRAINT users_organizer_has_organization
+      CHECK (role <> 'ORGANIZER' OR organization_id IS NOT NULL)
+  `);
+};
+
+/** @param {import('knex').Knex} knex */
+exports.down = async (knex) => {
+  await knex.raw(
+    'ALTER TABLE users DROP CONSTRAINT users_organizer_has_organization',
+  );
+
+  await knex.schema.alterTable('users', (table) => {
+    table.dropIndex(['organization_id'], 'users_organization_id_index');
+    table.dropColumn('organization_id');
+  });
+
+  await knex.schema.dropTable('organizations');
+};
+```
+
+**The `CHECK` encodes a business rule the application cannot bypass.** "An
+organizer always belongs to an organization" is now impossible to violate,
+including through a manual `UPDATE` or a future script. It also forces the
+promotion operation to set both columns in one statement, which is the correct
+behaviour regardless, so the constraint is shaping the code for the better
+rather than merely guarding it.
+
+**`ON DELETE RESTRICT`, not `SET NULL`.** `SET NULL` would leave an `ORGANIZER`
+with no organization, which is exactly the state the `CHECK` forbids, so the two
+would contradict each other and organization deletion would fail confusingly.
+`RESTRICT` refuses to delete an organization that still has members, which is
+the honest answer. Nothing deletes organizations in this phase; this is about
+which invariant the schema commits to.
+
+**`down` order matters.** The constraint references the column, and the column
+references the table, so they come apart in reverse. Dropping the table first
+would fail on the foreign key.
+
+## 2. The Organization entity
+
+`backend/src/organizations/organization.entity.ts`
+
+```ts
+import {
+  Column,
+  CreateDateColumn,
+  Entity,
+  PrimaryGeneratedColumn,
+  UpdateDateColumn,
+} from 'typeorm';
+
+@Entity('organizations')
+export class Organization {
+  @PrimaryGeneratedColumn('uuid')
+  id: string;
+
+  @Column({ type: 'text', unique: true })
+  name: string;
+
+  @CreateDateColumn({ type: 'timestamptz' })
+  createdAt: Date;
+
+  @UpdateDateColumn({ type: 'timestamptz' })
+  updatedAt: Date;
+}
+```
+
+## 3. The link on `User`
+
+Added to `backend/src/users/user.entity.ts`:
+
+```ts
+  @Column({ type: 'uuid', name: 'organization_id', nullable: true })
+  organizationId: string | null;
+
+  @ManyToOne(() => Organization, { onDelete: 'RESTRICT', nullable: true })
+  @JoinColumn({ name: 'organization_id' })
+  organization: Organization | null;
+```
+
+Both the scalar and the relation, mapped to the same column, which is the same
+pattern `RefreshToken` already uses for `userId`. The scalar is what every
+authorization check actually reads; the relation exists because it is the
+correct model and because Phase 3 will want to load an organization with its
+members.
+
+**Nothing loads the relation by default.** It is not eager, so the ownership
+comparison stays a single column against a single column, with no join.
+
+## 4. `organizationId` on the user response
+
+`backend/src/auth/dto/user.response.ts`:
+
+```ts
+export interface UserResponse {
+  id: string;
+  email: string;
+  role: Role;
+  organizationId: string | null;
+}
+```
+
+**This breaks three tests again**, for the same good reason as slice 1: they use
+whole-object equality.
+
+- `src/auth/dto/user.response.spec.ts`, whose `satisfies User` fixture now needs
+  `organizationId` and `organization`
+- `test/auth-register.e2e-spec.ts`, needs `organizationId: null`
+- `test/auth-login.e2e-spec.ts`, same
+
+That is the third time `toEqual` has caught a response shape change. It keeps
+earning its place.
+
+## 5. The `@Roles` decorator
+
+`backend/src/auth/roles.decorator.ts`
+
+```ts
+import { SetMetadata } from '@nestjs/common';
+import type { Role } from '../users/role.js';
+
+export const ROLES_METADATA_KEY = 'roles';
+
+export const Roles = (...roles: Role[]) =>
+  SetMetadata(ROLES_METADATA_KEY, roles);
+```
+
+This is the first *metadata* decorator in the project. `@CurrentUserId()` is a
+param decorator, which extracts something from the request;
+`@Roles()` attaches data to the route for a guard to read later. The mechanism
+that makes that possible is `ExecutionContext.getHandler()`.
+
+## 6. `RolesGuard`
+
+`backend/src/auth/roles.guard.ts`
+
+```ts
+import {
+  type CanActivate,
+  type ExecutionContext,
+  ForbiddenException,
+  Injectable,
+  InternalServerErrorException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import type { Role } from '../users/role.js';
+import { UsersService } from '../users/users.service.js';
+import type { AuthenticatedRequest } from './authenticated-request.js';
+import { ROLES_METADATA_KEY } from './roles.decorator.js';
+
+@Injectable()
+export class RolesGuard implements CanActivate {
+  constructor(
+    private readonly reflector: Reflector,
+    private readonly usersService: UsersService,
+  ) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const required = this.reflector.getAllAndOverride<Role[] | undefined>(
+      ROLES_METADATA_KEY,
+      [context.getHandler(), context.getClass()],
+    );
+
+    if (required === undefined || required.length === 0) {
+      return true;
+    }
+
+    const request = context.switchToHttp().getRequest<AuthenticatedRequest>();
+    const userId = request.authenticatedUserId;
+
+    // Only reachable if JwtAuthGuard did not run first.
+    if (userId === undefined) {
+      throw new InternalServerErrorException('RolesGuard requires JwtAuthGuard');
+    }
+
+    const user = await this.usersService.findById(userId);
+
+    if (user === null) {
+      throw new UnauthorizedException('Account no longer exists');
+    }
+
+    if (!required.includes(user.role)) {
+      throw new ForbiddenException('Insufficient role');
+    }
+
+    request.authenticatedUser = {
+      id: user.id,
+      role: user.role,
+      organizationId: user.organizationId,
+    };
+
+    return true;
+  }
+}
+```
+
+And `authenticated-request.ts` gains:
+
+```ts
+export interface AuthenticatedUser {
+  id: string;
+  role: Role;
+  organizationId: string | null;
+}
+
+export interface AuthenticatedRequest extends Request {
+  authenticatedUserId?: string;
+  authenticatedUser?: AuthenticatedUser;
+}
+```
+
+Three decisions here worth stating.
+
+**The guard reads no metadata, it allows.** A route with no `@Roles` is not an
+authorization decision this guard is entitled to make, so it returns `true` and
+gets out of the way. That is what makes it safe to apply at controller level.
+
+**The lookup lives here, not in `JwtAuthGuard`.** Section 3 decided authorization
+data is read per request rather than carried in the token, and this is where
+that read happens. Putting it in `JwtAuthGuard` instead would charge every
+authenticated endpoint a users-table query, including ones that only need the
+caller's id. Putting it here charges exactly the endpoints whose authorization
+depends on it, and `JwtAuthGuard` stays untouched.
+
+**It attaches what it loaded.** Without that, slice 3's ownership check would
+load the same user a second time to find its `organizationId`. The guard has
+already paid for the query, so it publishes the result.
+
+**Order is load-bearing.** `@UseGuards(JwtAuthGuard, RolesGuard)` executes left
+to right, and `RolesGuard` needs the identity the first one attaches. Getting it
+backwards produces a 500 from the guard clause above rather than a silent
+bypass, which is the failure mode to prefer.
+
+## 7. `@CurrentUser()`
+
+`backend/src/auth/current-user.decorator.ts`
+
+```ts
+import {
+  createParamDecorator,
+  type ExecutionContext,
+  InternalServerErrorException,
+} from '@nestjs/common';
+import type {
+  AuthenticatedRequest,
+  AuthenticatedUser,
+} from './authenticated-request.js';
+
+export const CurrentUser = createParamDecorator(
+  (_data: unknown, context: ExecutionContext): AuthenticatedUser => {
+    const request = context.switchToHttp().getRequest<AuthenticatedRequest>();
+    const user = request.authenticatedUser;
+
+    // Only reachable if the route has no @Roles, so RolesGuard never loaded it.
+    if (user === undefined) {
+      throw new InternalServerErrorException(
+        'Route must declare @Roles for @CurrentUser to be populated',
+      );
+    }
+
+    return user;
+  },
+);
+```
+
+Same loud-failure pattern as `@CurrentUserId()`: a wiring mistake becomes an
+obvious 500 in testing rather than a handler quietly receiving `undefined` and
+treating an unauthorized request as somebody.
+
+`@CurrentUserId()` stays for routes that only need the id and skip the role
+lookup entirely.
+
+## 8. The organizations service
+
+`backend/src/organizations/organizations.service.ts`
+
+```ts
+const NAME_UNIQUE_INDEX = 'organizations_name_unique';
+
+@Injectable()
+export class OrganizationsService {
+  constructor(
+    @InjectRepository(Organization)
+    private readonly organizationsRepo: Repository<Organization>,
+    @InjectDataSource()
+    private readonly dataSource: DataSource,
+  ) {}
+
+  async create(name: string): Promise<Organization> {
+    try {
+      return await this.organizationsRepo.save(
+        this.organizationsRepo.create({ name }),
+      );
+    } catch (error) {
+      if (isUniqueViolation(error, NAME_UNIQUE_INDEX)) {
+        throw new ConflictException('Organization name already taken');
+      }
+
+      throw error;
+    }
+  }
+
+  async assignOrganizer(organizationId: string, userId: string): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      const organization = await manager
+        .getRepository(Organization)
+        .findOne({ where: { id: organizationId } });
+
+      if (organization === null) {
+        throw new NotFoundException('Organization not found');
+      }
+
+      const users = manager.getRepository(User);
+      const target = await users.findOne({ where: { id: userId } });
+
+      if (target === null) {
+        throw new NotFoundException('User not found');
+      }
+
+      if (target.role === Role.Admin) {
+        throw new ConflictException('Cannot reassign an administrator');
+      }
+
+      // Both columns together: the CHECK constraint forbids an ORGANIZER
+      // without an organization, so setting the role alone would fail.
+      await users.update(
+        { id: userId },
+        { role: Role.Organizer, organizationId },
+      );
+    });
+  }
+}
+```
+
+**Throwing inside this transaction is correct**, and it is worth contrasting
+with Phase 1's reuse detection, where it would have been a bug. There, the
+transaction had to *commit* a revocation before rejecting, so the throw had to
+happen outside. Here, every failure should leave the database untouched, so
+rollback is exactly what we want. The rule is not "never throw in a
+transaction", it is "know whether the work so far must survive the rejection".
+
+**One flagged decision: refusing to reassign an `ADMIN`.** The spec does not
+cover this case, so rather than pick silently: an admin passed to this endpoint
+would otherwise be silently demoted to `ORGANIZER`, and if they were the only
+admin, nobody could promote them back. The proposal is `409`. Say if you would
+rather it be allowed, or handled by a separate explicit demote endpoint later.
+
+**Reassignment moves a user between organizations**, because a user belongs to
+at most one. Calling this twice with different organizations is a move, not an
+error, which follows from the cardinality decision.
+
+## 9. Controller and DTOs
+
+`backend/src/organizations/dto/create-organization.dto.ts`
+
+```ts
+export class CreateOrganizationDto {
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  name: string;
+}
+```
+
+`backend/src/organizations/dto/assign-organizer.dto.ts`
+
+```ts
+export class AssignOrganizerDto {
+  @IsUUID()
+  userId: string;
+}
+```
+
+`backend/src/organizations/organizations.controller.ts`
+
+```ts
+@Controller('organizations')
+@UseGuards(JwtAuthGuard, RolesGuard)
+export class OrganizationsController {
+  constructor(private readonly organizationsService: OrganizationsService) {}
+
+  @Post()
+  @Roles(Role.Admin)
+  async create(
+    @Body() createOrganizationDto: CreateOrganizationDto,
+  ): Promise<OrganizationResponse> {
+    const organization = await this.organizationsService.create(
+      createOrganizationDto.name,
+    );
+
+    return toOrganizationResponse(organization);
+  }
+
+  @Post(':id/organizers')
+  @Roles(Role.Admin)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async assignOrganizer(
+    @Param('id', ParseUUIDPipe) organizationId: string,
+    @Body() assignOrganizerDto: AssignOrganizerDto,
+  ): Promise<void> {
+    await this.organizationsService.assignOrganizer(
+      organizationId,
+      assignOrganizerDto.userId,
+    );
+  }
+}
+```
+
+**`ParseUUIDPipe` on the path parameter.** Without it a malformed id reaches
+Postgres and comes back as a 500 from a failed uuid cast. With it, the client
+gets a 400, which is the honest status for a malformed identifier.
+
+**`@UseGuards` at controller level, `@Roles` per method.** The guards apply to
+every route in the controller, including the ones slice 3 adds, and the roles
+are declared where they differ. `getAllAndOverride` is what makes a method-level
+`@Roles` win over a controller-level one.
+
+**A body `userId` is fine here**, even though "never trust client-provided
+ownership" is a hard rule. This route is `ADMIN`-only, and the id names the
+*target* of a privileged operation, not the caller's own identity. The rule
+prohibits deriving *who you are* from the client, not passing an argument.
+
+`toOrganizationResponse` is an explicit mapper, same as `toUserResponse`, so a
+column added later cannot leak by being forgotten.
+
+## 10. Module wiring
+
+`backend/src/organizations/organizations.module.ts`
+
+```ts
+@Module({
+  imports: [TypeOrmModule.forFeature([Organization]), AuthModule, UsersModule],
+  controllers: [OrganizationsController],
+  providers: [OrganizationsService],
+  exports: [OrganizationsService],
+})
+export class OrganizationsModule {}
+```
+
+`AuthModule` already exports `JwtAuthGuard`; it now also needs to export
+`RolesGuard`, and to provide it. `AppModule` imports `OrganizationsModule`.
+
+Dependency direction still holds: `organizations` depends on `auth` and `users`,
+neither depends back.
+
+## 11. Tests
+
+**Unit, `src/auth/roles.guard.spec.ts`.** The guard is worth unit testing
+because its four branches are pure logic with two injected collaborators, both
+trivially faked. Cases:
+
+- no metadata on the route, allows without touching the database
+- required role matches, allows and attaches `authenticatedUser`
+- required role does not match, throws `ForbiddenException`
+- `authenticatedUserId` missing, throws `InternalServerErrorException`
+- user no longer exists, throws `UnauthorizedException`
+
+A small `ExecutionContext` fake is enough: `switchToHttp().getRequest()`
+returning a plain object, plus `getHandler()` and `getClass()` returning stubs.
+
+**End-to-end, `test/organizations.e2e-spec.ts`.** Truncates `users` and
+`organizations`. Needs a seeded admin, so a helper promotes a registered user
+with raw SQL rather than depending on the seed script.
+
+- unauthenticated `POST /organizations` returns `401`
+- a plain `USER` returns `403`
+- an `ADMIN` returns `201` with `{ id, name }`
+- a duplicate name returns `409`
+- an empty or whitespace-only name returns `400`
+- assigning an organizer returns `204`, and the target's `role` and
+  `organizationId` are both set
+- assigning to an unknown user returns `404`
+- assigning within an unknown organization returns `404`
+- a malformed organization id returns `400`, not `500`
+- a plain `USER` assigning returns `403`
+- assigning an `ADMIN` returns `409`
+- **the constraint holds against raw SQL**: setting `role = 'ORGANIZER'` with
+  `organization_id` left null is rejected by the database
+
+That last one is the counterpart of slice 1's `'WIZARD'` test, and it is the one
+that proves the invariant rather than the code path.
+
+## 12. How this gets verified
+
+1. `typecheck`, `typecheck:db`, `lint`, `build` clean.
+2. `db:up`, then `\d organizations` and `\d users` showing the foreign key,
+   the index, and `users_organizer_has_organization`.
+3. `db:down` then `db:up`, proving the reverse order works.
+4. Full unit and e2e suites, including the three updated whole-object
+   assertions.
+5. Live: seed an admin, create an organization, register a second user, promote
+   them, and confirm `/auth/me` for that user now reports
+   `"role": "ORGANIZER"` with a non-null `organizationId`.
+6. Live: repeat the create as the plain user and confirm `403`.
+
+## 13. Things to watch when applying this
+
+- **Three whole-object assertions break first**, by design. Update them rather
+  than loosening to `toMatchObject`.
+- **`down` must drop constraint, then index, then column, then table.** Any other
+  order fails on a dependency.
+- **`RolesGuard` needs `Reflector`**, which Nest provides globally; it does not
+  need declaring as a provider, but the guard itself does.
+- **A rollback past migration 3 still loses roles**, as recorded in slice 1, and
+  now also loses organization membership. Re-run `npm run seed:admin` and
+  recreate any test organizations.
+- **Adding the `organization` relation to `User` means `satisfies User` fixtures
+  need both new properties.** The unit test will fail to compile until updated,
+  which is the type system doing its job.
