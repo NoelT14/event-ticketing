@@ -14,9 +14,9 @@ records what was decided, on 2026-09-06, and why.
 | --- | --- | --- | --- |
 | 0 | Design brief | Domain, lifecycle, schema, decisions | **approved** |
 | 1 | Events | `events` with `DRAFT`/`PUBLISHED`, scoped writes, publish | done |
-| 2 | Ticket types | `ticket_types`, inventory columns and constraints | not started |
-| 3 | Public browsing | Anonymous read paths with pagination | not started |
-| 4 | Credits | `users.credits`, starting balance, `ADMIN` grant | not started |
+| 2 | Ticket types | `ticket_types`, inventory columns and constraints | applied, **publish rule outstanding** |
+| 3 | Public browsing | Anonymous read paths with pagination | **drafted, awaiting review** |
+| 4 | Credits | `users.credits`, starting balance, `ADMIN` grant | **drafted, awaiting review** |
 | 5 | Reservations | Create and cancel. **Deliberately naive**, see section 11 | not started |
 | 6 | Confirm and payments | Credit deduction, `payments` ledger | not started |
 
@@ -706,3 +706,1289 @@ controller's own module injector.
   starting point.
 - `description` cannot be cleared back to `null` through `PATCH`, because `??`
   treats `null` as "no change". A known gap, not a surprise.
+
+
+---
+
+# Slice 2 — Ticket types
+
+**Drafted, awaiting review.** Nothing below is in the project yet.
+
+Same shape as slice 1: **what it means in business terms** first, then the code,
+then the reasoning.
+
+## The story this slice tells
+
+**In business terms.** The organizer has a draft concert. Now they decide what
+they are actually selling: a "General" tier at 25 credits with 500 seats, and a
+"VIP" tier at 90 credits with 40 seats. Each tier has its own price and its own
+stock, because they sell out independently. From this point the venue can see
+exactly how many of each remain.
+
+Two rules follow immediately and both are enforced by the database rather than
+by hope. **You can never sell more than you have**, and **you can never hand
+back more than existed**. Those two sentences are the entire reason this project
+exists, and this slice is where they first become real.
+
+Once at least one tier exists, the concert can finally be published. Until then
+publishing is refused, which is what the `DRAFT` state was for all along.
+
+## What ships
+
+- Migration 6: `ticket_types` with the inventory columns and their constraints.
+- `POST /events/:id/ticket-types` and `PATCH /ticket-types/:id`.
+- Ownership scoped **through the event**, which is one level deeper than
+  anything so far.
+- The publish rule from slice 1 that could not be written yet.
+
+Nothing sells tickets yet. `quantity_available` only ever equals
+`quantity_total` until slice 5 starts decrementing it.
+
+## Suggested order
+
+1. Migration 6
+2. `ticket-type.entity.ts`, DTOs, response mapper
+3. `ticket-type.service.ts`
+4. The two controllers, then the module
+5. The publish rule in `event.service.ts`
+
+## 1. Migration 6
+
+**In business terms.** This writes down what a ticket tier is: it belongs to one
+event, it has a name unique within that event, a price, how many were ever put
+on sale, and how many are left. The last two are the numbers the whole system
+protects.
+
+```js
+// @ts-check
+'use strict';
+
+/** @param {import('knex').Knex} knex */
+exports.up = async (knex) => {
+  await knex.schema.createTable('ticket_types', (table) => {
+    table.uuid('id').primary().defaultTo(knex.raw('gen_random_uuid()'));
+
+    table
+      .uuid('event_id')
+      .notNullable()
+      .references('id')
+      .inTable('events')
+      .onDelete('RESTRICT');
+
+    table.text('name').notNullable();
+    table.unique(['event_id', 'name'], { indexName: 'ticket_types_event_id_name_unique' });
+
+    table.integer('price_credits').notNullable();
+    table.integer('quantity_total').notNullable();
+    table.integer('quantity_available').notNullable();
+
+    table.timestamp('created_at', { useTz: true }).notNullable().defaultTo(knex.fn.now());
+    table.timestamp('updated_at', { useTz: true }).notNullable().defaultTo(knex.fn.now());
+
+    table.index(['event_id'], 'ticket_types_event_id_index');
+  });
+
+  await knex.raw(`
+    ALTER TABLE ticket_types
+      ADD CONSTRAINT ticket_types_price_non_negative
+      CHECK (price_credits >= 0)
+  `);
+
+  await knex.raw(`
+    ALTER TABLE ticket_types
+      ADD CONSTRAINT ticket_types_total_positive
+      CHECK (quantity_total > 0)
+  `);
+
+  // The two rules the whole project exists to keep.
+  await knex.raw(`
+    ALTER TABLE ticket_types
+      ADD CONSTRAINT ticket_types_available_within_total
+      CHECK (quantity_available >= 0 AND quantity_available <= quantity_total)
+  `);
+};
+
+/** @param {import('knex').Knex} knex */
+exports.down = async (knex) => {
+  await knex.raw('ALTER TABLE ticket_types DROP CONSTRAINT ticket_types_available_within_total');
+  await knex.raw('ALTER TABLE ticket_types DROP CONSTRAINT ticket_types_total_positive');
+  await knex.raw('ALTER TABLE ticket_types DROP CONSTRAINT ticket_types_price_non_negative');
+
+  await knex.schema.dropTable('ticket_types');
+};
+```
+
+**`CHECK (quantity_available >= 0 AND quantity_available <= quantity_total)` is
+the single most important line in the project.** The lower bound is what makes
+overselling impossible even when the application is wrong, and Phase 4 is going
+to lean on it hard. The upper bound stops a buggy cancellation from returning
+more stock than ever existed, which is the mirror-image mistake and much easier
+to write by accident.
+
+**`price_credits` is an integer.** Credits are whole units, so money never
+touches a float. A ticketing system that accumulates rounding error in its
+prices is a ticketing system that cannot balance its books.
+
+**`UNIQUE (event_id, name)`** means one concert cannot have two tiers called
+"VIP", while a different concert may of course have its own. Uniqueness is
+scoped to the event, not global.
+
+**`ON DELETE RESTRICT` again.** You cannot delete an event that still has tiers
+attached, for the same reason you cannot delete a venue with events.
+
+## 2. The entity
+
+```ts
+@Entity('ticket_types')
+export class TicketType {
+  @PrimaryGeneratedColumn('uuid')
+  id: string;
+
+  @Column({ type: 'uuid', name: 'event_id' })
+  eventId: string;
+
+  @ManyToOne(() => Event, { onDelete: 'RESTRICT', nullable: false })
+  @JoinColumn({ name: 'event_id' })
+  event: Event;
+
+  @Column({ type: 'text' })
+  name: string;
+
+  @Column({ type: 'int' })
+  priceCredits: number;
+
+  @Column({ type: 'int' })
+  quantityTotal: number;
+
+  @Column({ type: 'int' })
+  quantityAvailable: number;
+
+  @CreateDateColumn({ type: 'timestamptz' })
+  createdAt: Date;
+
+  @UpdateDateColumn({ type: 'timestamptz' })
+  updatedAt: Date;
+}
+```
+
+**Every decorator from `typeorm`**, never `typeorm/browser`. Slice 1 lost time
+to that exact mistake: the browser build has its own metadata store, so the
+relation registers somewhere the runtime never reads and silently does not
+exist.
+
+The `event` relation is what makes the ownership scoping in section 4 possible.
+
+## 3. DTOs
+
+**In business terms.** What an organizer may send when adding or editing a tier,
+and nothing else. They may not set `quantityAvailable` directly: how many are
+left is a consequence of sales, not something anyone types in.
+
+```ts
+export class CreateTicketTypeDto {
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  name: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  priceCredits: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  quantityTotal: number;
+}
+```
+
+`UpdateTicketTypeDto` is the same three fields, all `@IsOptional()`.
+
+**No `quantityAvailable` and no `eventId` on either.** The available count is
+derived, and the event comes from the URL. Anything else in the body is a `400`
+from the pipe, with no code here.
+
+The response returns all five: `id`, `eventId`, `name`, `priceCredits`,
+`quantityTotal`, `quantityAvailable`. Reading how many are left is exactly what
+a buyer and an organizer both want.
+
+## 4. Ownership, one level deeper
+
+**In business terms.** A tier does not know which venue it belongs to. It knows
+its concert, and the concert knows the venue. So answering "may this person edit
+this tier?" means following that chain.
+
+This is the join the design brief promised in section 7:
+
+```ts
+private scopeFor(
+  id: string,
+  caller: AuthenticatedUser,
+): FindOptionsWhere<TicketType> {
+  if (caller.role === Role.Admin) {
+    return { id };
+  }
+
+  if (caller.organizationId === null) {
+    throw new NotFoundException(TICKET_TYPE_NOT_FOUND);
+  }
+
+  // Nested where on the relation: TypeORM joins events and filters on it.
+  return { id, event: { organizationId: caller.organizationId } };
+}
+```
+
+which produces, in effect:
+
+```sql
+SELECT tt.* FROM ticket_types tt
+  INNER JOIN events e ON e.id = tt.event_id
+ WHERE tt.id = :id AND e.organization_id = :callerOrganizationId
+```
+
+**Ownership is stored once, on the event.** The alternative was denormalising
+`organization_id` onto `ticket_types` to skip the join, and section 7 rejected
+it: a copied ownership fact that goes stale is a security bug, not a performance
+win. The join is on an indexed primary key.
+
+**Verify the generated SQL when applying this.** Nested `where` on a relation is
+supported, but whether TypeORM emits an inner join or a left join with the
+condition in `WHERE` is worth confirming with `DB_LOGGING=true`. Both are correct
+here because `event_id` is `NOT NULL`, but it should be checked rather than
+assumed, the way the `[rows, rowCount]` surprise in Phase 1 taught us.
+
+For **creating**, there is no tier to scope yet, so the service reuses
+`EventService.findforCaller(eventId, caller)`. That call already returns `404`
+for another venue's event, so the rule lives in exactly one place.
+
+## 5. Changing capacity, the interesting rule
+
+**In business terms.** A venue opens the balcony and wants 50 more General
+tickets. Or a tier oversold on paper and they need to shrink it. Neither may
+corrupt the count of what is already gone.
+
+The number that must be preserved is **how many have been sold**:
+
+```
+sold = quantityTotal - quantityAvailable
+```
+
+So when the total changes:
+
+```
+newAvailable = newTotal - sold
+```
+
+- 500 total, 80 sold, raise to 600: available goes from 420 to 520. Correct.
+- 500 total, 80 sold, cut to 100: available becomes 20. Correct.
+- 500 total, 480 sold, cut to 100: available would be **-380**. Rejected with a
+  `400`, because you cannot un-sell tickets people already hold.
+
+```ts
+const sold = ticketType.quantityTotal - ticketType.quantityAvailable;
+const nextTotal = dto.quantityTotal ?? ticketType.quantityTotal;
+
+if (nextTotal < sold) {
+  throw new BadRequestException(
+    `Cannot reduce capacity below ${String(sold)} already reserved`,
+  );
+}
+
+ticketType.quantityTotal = nextTotal;
+ticketType.quantityAvailable = nextTotal - sold;
+```
+
+The `CHECK` constraint remains the backstop; this check exists so the organizer
+gets a `400` that explains itself rather than a `500`.
+
+**A note for Phase 4.** This makes the organizer a second writer to
+`quantity_available`, alongside the buyer. Two different actors on one hot row
+is exactly the situation Phase 4 has to reason about, and it is worth
+remembering that this path exists rather than rediscovering it later.
+
+**Price changes are not versioned.** Editing a price changes it for everyone who
+has not yet paid. Once reservations exist in slice 5, a `PENDING` reservation
+made at the old price would confirm at the new one. Recording it now as a known
+simplification; a real system snapshots the price onto the reservation.
+
+## 6. The publish rule, finally
+
+**In business terms.** Publishing means "this is now on sale". An event with no
+tiers has nothing to sell, so publishing it would put an empty shop window in
+front of customers. Slice 1 could not enforce this because tiers did not exist.
+
+In `event.service.ts`, `publishForCaller` gains one check before flipping the
+status:
+
+```ts
+const tierCount = await this.ticketTypesRepo.countBy({ eventId: event.id });
+
+if (tierCount === 0) {
+  throw new ConflictException('Cannot publish an event with no ticket types');
+}
+```
+
+`409`, consistent with publishing twice: both mean the event is not in a state
+where the request makes sense.
+
+**Where the repository comes from.** `EventModule` adds `TicketType` to its
+`forFeature`, so `EventService` can count. The alternative, importing
+`TicketTypeModule`, would create a cycle, because `TicketTypeModule` imports
+`EventModule` for `findforCaller`. A count query is the smallest thing that
+answers a rule which is genuinely *about events* even though the fact it needs
+lives elsewhere.
+
+## 7. Controllers and module
+
+```ts
+@Controller('events/:eventId/ticket-types')
+@UseGuards(JwtAuthGuard, RolesGuard)
+export class EventTicketTypeController {
+  @Post()
+  @Roles(Role.Organizer, Role.Admin)
+  async create(
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @CurrentUser() caller: AuthenticatedUser,
+    @Body() dto: CreateTicketTypeDto,
+  ): Promise<TicketTypeResponse> { ... }
+}
+```
+
+```ts
+@Controller('ticket-types')
+@UseGuards(JwtAuthGuard, RolesGuard)
+export class TicketTypeController {
+  @Patch(':id')
+  @Roles(Role.Organizer, Role.Admin)
+  async update(...): Promise<TicketTypeResponse> { ... }
+}
+```
+
+Same shape as slice 1: creation is nested under its parent because it happens
+*within* an event; editing addresses the tier directly.
+
+```ts
+@Module({
+  imports: [
+    TypeOrmModule.forFeature([TicketType]),
+    AuthModule,
+    EventModule,
+  ],
+  controllers: [EventTicketTypeController, TicketTypeController],
+  providers: [TicketTypeService],
+  exports: [TicketTypeService],
+})
+export class TicketTypeModule {}
+```
+
+`AuthModule` because `@UseGuards` builds the guards in this module's injector.
+`EventModule` for `EventService.findforCaller`. `AppModule` imports
+`TicketTypeModule`.
+
+## 8. Tests
+
+`backend/test/ticket-types.e2e-spec.ts`, with the same cast as slice 1 plus an
+event in each organization.
+
+**Creating**
+
+- unauthenticated `401`, plain customer `403`
+- the owning organizer creates a tier, `201`, and `quantityAvailable` equals
+  `quantityTotal`
+- creating on **another venue's event** returns `404`, and no row is written
+- an `ADMIN` creates on either
+- a duplicate name within the same event returns `409`
+- the **same name on a different event** succeeds, proving the uniqueness is
+  scoped
+- `priceCredits: -1` and `quantityTotal: 0` both return `400`
+- a body carrying `quantityAvailable` or `eventId` returns `400`
+
+**Editing capacity**
+
+- raising the total raises available by the same amount
+- lowering the total below what is already sold returns `400`, with the row
+  unchanged. Sold is simulated with a direct `UPDATE` to `quantity_available`,
+  since nothing sells tickets until slice 5
+- editing **another venue's tier** returns `404`, and the row is unchanged
+
+**Publishing**
+
+- publishing an event with no tiers returns `409`
+- adding a tier then publishing returns `201` and the event is `PUBLISHED`
+
+**The constraints, not the code**
+
+- a raw `UPDATE` setting `quantity_available = -1` is refused
+- a raw `UPDATE` setting `quantity_available` above `quantity_total` is refused
+- a raw `DELETE` of an event that still has tiers is refused
+
+## 9. How this gets verified
+
+1. `typecheck`, `typecheck:db`, `lint`, `build` clean.
+2. `\d ticket_types`: the foreign key, the composite unique index, and all
+   three `CHECK`s.
+3. `db:down` then `db:up`.
+4. Full unit and e2e suites green.
+5. **`DB_LOGGING=true` once**, to read the SQL the nested `where` actually
+   generates and confirm the join is what section 4 claims.
+
+## 10. Things to watch when applying this
+
+- **Import every decorator from `typeorm`.** Slice 1's silent broken relation
+  came from `typeorm/browser`, and the new entity has the same shape.
+- **`EventModule` gains `TicketType` in `forFeature`**, and that is deliberate,
+  not a mistake. Importing `TicketTypeModule` instead would be a cycle.
+- **`countBy` versus `count`.** `countBy(where)` is the short form; getting it
+  wrong returns the count of the whole table, which would make the publish rule
+  pass for an event with no tiers of its own. Worth a test that publishes event
+  B while only event A has tiers.
+- **Capacity edits touch `quantity_available`**, which Phase 4 will treat as a
+  hot row with two writers.
+
+
+---
+
+# Slice 3 — Public browsing
+
+**Drafted, awaiting review.** Nothing below is in the project yet.
+
+## The story this slice tells
+
+**In business terms.** Everything so far has been the back office. A venue logs
+in, creates a concert, prices its tiers, publishes it. Nobody outside can see
+any of it, so the product does not exist yet as far as a customer is concerned.
+
+This slice opens the shop window. **Anyone, with no account at all**, can browse
+what is on sale and open one concert to see its tiers and how many seats remain.
+Drafts stay invisible: a customer must never find a half-finished event with no
+prices on it. And because the door is now open to the whole internet, the list
+can never return "everything" — it hands back a page at a time.
+
+There is one loose end from slice 1 to tie off. An organizer also needs to see
+their **own** drafts, and the public route cannot show them. Section 5 resolves
+it.
+
+## What ships
+
+- `GET /events` — public, `PUBLISHED` only, paginated.
+- `GET /events/:id` — public, `PUBLISHED` only, with its ticket tiers.
+- `GET /organizations/:organizationId/events` — the organizer's own list,
+  **all statuses**, paginated.
+- A reusable pagination DTO and response envelope in `common/`.
+- `EventController`'s guards move from the class to the individual methods.
+
+## Suggested order
+
+1. `common/dto/pagination-query.dto.ts` and `common/types/paginated.ts`
+2. The three service methods
+3. `event-detail-response.dto.ts`
+4. `EventController` restructured, `OrganizationEventController` extended
+5. Tests, then `EXPLAIN`
+
+## 1. The trap: guards move from the class to the method
+
+**In business terms.** Two of these routes must be open to strangers and two
+must not. They live on the same controller.
+
+Every controller so far has been uniform, so `@UseGuards` sat on the class.
+`EventController` no longer is:
+
+```ts
+@Controller('events')
+export class EventController {
+  @Get()          // public
+  @Get(':id')     // public
+
+  @Patch(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.Organizer, Role.Admin)
+
+  @Post(':id/publish')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.Organizer, Role.Admin)
+}
+```
+
+Two failure modes, in opposite directions, and both are quiet:
+
+**Leaving `@UseGuards` on the class** protects the public routes. The symptom is
+a `401` on a route that was supposed to need no token — annoying, but loud, and
+a test catches it immediately.
+
+**Putting `@Roles` on a method with no `RolesGuard` reachable** is the dangerous
+one. `@Roles` is only `SetMetadata`; it writes a value and nothing reads it. The
+route then accepts *any* authenticated user, including a plain customer, with no
+error anywhere. That is why both decorators are repeated together on each
+protected method rather than split up.
+
+`OrganizationEventController` keeps its class-level guards, because every route
+on it is authenticated.
+
+## 2. Pagination, and why it is not optional here
+
+**In business terms.** A public list with no limit is a download button for the
+entire events table. Someone will find it.
+
+`src/common/dto/pagination-query.dto.ts`:
+
+```ts
+import { Type } from 'class-transformer';
+import { IsInt, IsOptional, Max, Min } from 'class-validator';
+
+export const MAX_PAGE_SIZE = 50;
+
+export class PaginationQueryDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_PAGE_SIZE)
+  @IsOptional()
+  limit: number = 20;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @IsOptional()
+  offset: number = 0;
+}
+```
+
+`src/common/types/paginated.ts`:
+
+```ts
+export interface Paginated<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export function paginated<T>(
+  items: T[],
+  total: number,
+  query: { limit: number; offset: number },
+): Paginated<T> {
+  return { items, total, limit: query.limit, offset: query.offset };
+}
+```
+
+**`@Type(() => Number)` is mandatory, not decoration.** The global pipe runs
+with `enableImplicitConversion: false`, so `?limit=10` arrives as the string
+`'10'` and `@IsInt()` would reject it. That setting is deliberate — implicit
+conversion turns `Boolean('false')` into `true` — so every numeric input in this
+project pays the same one-line cost.
+
+**`@Max(50)` is the actual defence.** Without a ceiling, `?limit=999999` is the
+unbounded list with extra steps. `@Min(1)` matters too: `limit=0` would
+otherwise become `take: 0`, which TypeORM reads as "no limit".
+
+**Defaults live on the class, not in the service.** `whitelist` strips unknown
+keys before the value reaches the handler, and a missing key keeps the class
+default, so the service always receives two real numbers.
+
+**A side effect worth knowing:** `forbidNonWhitelisted` is global, so
+`GET /events?page=2` returns `400` rather than silently ignoring the parameter.
+Strict, and consistent with every other endpoint here.
+
+**Offset pagination has a known ceiling.** `OFFSET 10000` makes Postgres produce
+and discard ten thousand rows. Keyset pagination (`WHERE starts_at > :last`) is
+the fix and it does not degrade, but it cannot jump to an arbitrary page. At
+this scale offset is right; the point is to know which one is in use and why,
+not to pre-optimise.
+
+## 3. `GET /events`
+
+**In business terms.** "What is on sale, soonest first."
+
+```ts
+async listPublished(
+  limit: number,
+  offset: number,
+): Promise<[Event[], number]> {
+  return this.eventsRepo.findAndCount({
+    where: { status: EventStatus.Published },
+    order: { startsAt: 'ASC', id: 'ASC' },
+    take: limit,
+    skip: offset,
+  });
+}
+```
+
+**The `status` filter is a scoped `WHERE`, not a check after loading.** Same
+principle as ownership in slice 1: there is no unscoped public read anywhere in
+the service, so no future code path can forget the filter.
+
+**`id` in the `ORDER BY` is not cosmetic.** Two events starting at the same
+instant have no defined relative order. Postgres may return them differently
+between two queries, so page 1 and page 2 could both contain the same row, or
+neither. A tiebreaker on a unique column makes paging deterministic. This is a
+real bug that only appears with duplicate sort keys, which is exactly when
+nobody is testing for it.
+
+**This is what `events_status_starts_at_index` was built for** in slice 1. The
+index is on `(status, starts_at)`, and the query filters on the first column and
+orders by the second, so Postgres can walk the index in order instead of sorting.
+Section 8 verifies that with `EXPLAIN` rather than assuming it.
+
+**`findAndCount` issues two queries**, the page and a `COUNT(*)`. That is the
+price of returning `total` so a client can render "page 3 of 12". Worth stating,
+because the count touches every matching row and is often the more expensive
+half.
+
+**Past events are not filtered out.** A concert that already happened still
+appears. Hiding it would be inventing a business rule; say so if it should.
+
+## 4. `GET /events/:id`, and the N+1 question
+
+**In business terms.** One concert, with what you can buy and how many are left.
+
+```ts
+async findPublishedById(id: string): Promise<Event> {
+  const event = await this.eventsRepo.findOne({
+    where: { id, status: EventStatus.Published },
+  });
+
+  if (event === null) {
+    throw new NotFoundException(EVENT_NOT_FOUND);
+  }
+
+  return event;
+}
+
+async listTicketTypes(eventId: string): Promise<TicketType[]> {
+  return this.ticketTypesRepo.find({
+    where: { eventId },
+    order: { priceCredits: 'ASC', name: 'ASC' },
+  });
+}
+```
+
+**A draft returns `404`, not `403`.** Phase 2's rule, unchanged: a `403` would
+confirm the event exists, which is a leak on a public route. To a stranger a
+draft is indistinguishable from an id that was never used.
+
+**No `@OneToMany` on `Event`, deliberately.** The obvious alternative is a
+relation plus `relations: { ticketTypes: true }`. Two reasons against it here:
+
+- `event.entity.ts` would import `ticket-type.entity.ts`, which already imports
+  `event.entity.ts`. TypeORM's `() => TicketType` arrow makes that survivable,
+  but a circular import between ES modules is a hazard not worth taking for a
+  convenience.
+- `EventService` **already has** `ticketTypesRepo` injected — slice 2's publish
+  rule needs it. The second query is free.
+
+**The N+1 lesson is the real content of this section.** Loading tiers for one
+event is two queries, which is fine. Loading tiers for a *list* of twenty events
+by calling `listTicketTypes` in a loop would be twenty-one queries, and it would
+look perfectly reasonable in the code. So the list endpoint returns no tiers at
+all, and that is a decision rather than an omission. If a listing ever needs a
+"from 25 credits" badge, the answer is one grouped aggregate query, not a loop.
+
+`src/event/dto/event-detail-response.dto.ts`:
+
+```ts
+export interface EventDetailResponse extends EventResponse {
+  ticketTypes: TicketTypeResponse[];
+}
+
+export function toEventDetailResponse(
+  event: Event,
+  ticketTypes: TicketType[],
+): EventDetailResponse {
+  return {
+    ...toEventResponse(event),
+    ticketTypes: ticketTypes.map(toTicketTypeResponse),
+  };
+}
+```
+
+Reuses both existing mappers, so the tier shape stays defined in one place.
+
+**Tiers come back cheapest first**, with `name` as the tiebreaker for the same
+determinism reason as above.
+
+## 5. The draft wrinkle, resolved
+
+**In business terms.** The organizer needs a screen listing their venue's
+events, drafts included. The public route cannot serve it, because it filters
+drafts out by design.
+
+Section 13 of the brief left this open. Two ways to close it:
+
+**Optional authentication.** One URL, `GET /events/:id`, behind a guard that
+attaches the caller when a token is present and shrugs when it is not. The
+handler then shows a draft to its owner. This is what large sites do, and it
+keeps the URL space small. The cost is a second guard whose entire job is to
+**swallow authentication failures**, which is a dangerous object to have lying
+around: applied to the wrong route by a future copy-paste, it silently makes
+that route public.
+
+**A separate, plainly authenticated route.** `GET /organizations/:id/events`,
+guarded exactly like the `POST` beside it, reusing `canReach` unchanged.
+
+**Recommendation: the separate route.** It mirrors
+`POST /organizations/:id/events` exactly, it introduces no guard that fails
+open, and what an organizer console actually needs is the *list*, not a single
+draft by id. Nothing is lost: creating and editing both return the event in the
+response already.
+
+```ts
+async listForOrganization(
+  organizationId: string,
+  caller: AuthenticatedUser,
+  limit: number,
+  offset: number,
+): Promise<[Event[], number]> {
+  if (!canReach(organizationId, caller)) {
+    throw new NotFoundException(ORGANIZATION_NOT_FOUND);
+  }
+
+  return this.eventsRepo.findAndCount({
+    where: { organizationId },
+    order: { startsAt: 'ASC', id: 'ASC' },
+    take: limit,
+    skip: offset,
+  });
+}
+```
+
+An organizer asking for another venue gets `404`. An admin may ask for any. That
+is `canReach` doing the same job it has done since Phase 2, with no new concept
+introduced.
+
+**A consequence to accept:** an admin listing a venue that does not exist gets
+an empty page, not a `404`. An empty *list* is not the same kind of lie a `200`
+on a nonexistent *object* would be, and pre-checking existence would cost a
+second query to produce a nicer error. Recorded rather than fixed.
+
+## 6. Controllers
+
+```ts
+@Controller('events')
+export class EventController {
+  @Get()
+  async list(
+    @Query() query: PaginationQueryDto,
+  ): Promise<Paginated<EventResponse>> {
+    const [events, total] = await this.eventService.listPublished(
+      query.limit,
+      query.offset,
+    );
+
+    return paginated(events.map(toEventResponse), total, query);
+  }
+
+  @Get(':id')
+  async findOne(
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<EventDetailResponse> {
+    const event = await this.eventService.findPublishedById(id);
+
+    return toEventDetailResponse(
+      event,
+      await this.eventService.listTicketTypes(event.id),
+    );
+  }
+
+  // @Patch(':id') and @Post(':id/publish') are unchanged, except that each now
+  // carries its own @UseGuards(JwtAuthGuard, RolesGuard).
+}
+```
+
+`OrganizationEventController` gains one method and keeps its class guards:
+
+```ts
+@Get()
+@Roles(Role.Organizer, Role.Admin)
+async list(
+  @Param('organizationId', ParseUUIDPipe) organizationId: string,
+  @CurrentUser() caller: AuthenticatedUser,
+  @Query() query: PaginationQueryDto,
+): Promise<Paginated<EventResponse>> {
+  const [events, total] = await this.eventService.listForOrganization(
+    organizationId,
+    caller,
+    query.limit,
+    query.offset,
+  );
+
+  return paginated(events.map(toEventResponse), total, query);
+}
+```
+
+**`ParseUUIDPipe` on `:id` matters more on a public route.** Without it a
+garbage id reaches Postgres and comes back as an invalid-input-syntax error,
+which surfaces as a `500` blaming the server for a client's mistake. With it,
+`400`.
+
+## 7. Tests
+
+`backend/test/browsing.e2e-spec.ts`. The fixture needs published and draft
+events in two organizations, and tiers on at least one.
+
+**`GET /events`**
+
+- works with **no `Authorization` header at all** — the headline of the slice
+- returns only `PUBLISHED`; a draft in the same organization is absent
+- `total` counts published events, not every row in the table
+- `limit` and `offset` page correctly, and the two pages do not overlap
+- `?limit=51`, `?limit=0` and `?offset=-1` all return `400`
+- `?page=2` returns `400`, proving `forbidNonWhitelisted` reaches query DTOs
+- the default page size applies when nothing is sent
+- events come back ordered by `startsAt` ascending
+
+**`GET /events/:id`**
+
+- an anonymous caller gets a published event **with its tiers**, cheapest first
+- `quantityAvailable` is present, since that is the number a buyer wants
+- a **draft** returns `404` to an anonymous caller
+- a draft returns `404` **to its own organizer too** on this route: public means
+  public for everyone
+- an unknown id returns `404`, a malformed id returns `400`
+
+**`GET /organizations/:id/events`**
+
+- unauthenticated `401`, plain customer `403`
+- the owning organizer sees their **drafts and published** events
+- an organizer asking for another venue gets `404`
+- an admin sees any venue's events
+
+**The guards actually moved**
+
+- `PATCH /events/:id` with no token still returns `401`
+- `POST /events/:id/publish` as a plain customer still returns `403`
+
+Those last two look redundant against slice 1's suite, and they are exactly the
+tests that catch a class-level `@UseGuards` being deleted wholesale instead of
+being moved down onto the methods.
+
+## 8. How this gets verified
+
+1. `typecheck`, `lint`, `build` clean.
+2. Full unit and e2e suites green.
+3. **`EXPLAIN ANALYZE`** on the listing query, with the plan recorded here:
+
+   ```sql
+   EXPLAIN ANALYZE
+   SELECT * FROM events
+    WHERE status = 'PUBLISHED'
+    ORDER BY starts_at ASC, id ASC
+    LIMIT 20 OFFSET 0;
+   ```
+
+   The plan should show `events_status_starts_at_index` and **no `Sort` node**.
+   If a `Sort` appears, the index is not being walked in order and the reason
+   needs finding rather than ignoring. On a table with a handful of rows
+   Postgres prefers a sequential scan regardless, so this is worth running after
+   seeding a few thousand rows: the number is the point, not the ritual.
+4. `curl` with no token against both public routes, to prove it outside the test
+   harness.
+
+## 9. Carried forward
+
+- **Still no rate limiting.** This slice creates the first anonymous surface in
+  the project, and Phase 5's Redis limiter is what it is waiting for. Section 8
+  of the brief recorded it as an accepted risk; it is now a live one.
+- **Offset pagination** is in place, keyset is not. Fine now, named for later.
+- **The listing shows no price.** Adding "from N credits" needs an aggregate,
+  not a loop, and the spec does not ask for it.
+
+
+---
+
+# Slice 4 — Credits
+
+**Drafted, awaiting review.** Nothing below is in the project yet.
+
+## The story this slice tells
+
+**In business terms.** Tickets cost something. This project does not take real
+money — the amendment in `CLAUDE.md` settled that — so it uses an internal
+currency. Every account carries a **credit balance**. New accounts start with a
+handful so the platform is usable from the first minute, and an **administrator
+can top anyone up**, which stands in for the payment provider a real system
+would have.
+
+Nothing spends credits yet. Slice 6 does that. This slice exists so that when
+the spending arrives, the balance is already a real column with a real rule
+attached to it: **it can never go below zero.** That is the same shape of
+promise as the ticket counter, on a different table, and Phase 4 will have to
+hold both at once.
+
+## What ships
+
+- Migration 7: `users.credits`, `NOT NULL DEFAULT 0`, `CHECK (credits >= 0)`.
+- `STARTING_CREDITS` in the environment, applied at registration.
+- `credits` on every user response.
+- `POST /users/:userId/credits` — `ADMIN` only.
+
+## Suggested order
+
+1. Migration 7
+2. `STARTING_CREDITS` through `env.validation.ts` and `app.config.ts`
+3. The entity column and `UserResponse`
+4. `UsersService.create` and `UsersService.grantCredits`
+5. `CreditsController` and `CreditsModule`
+6. Tests
+
+## 1. Migration 7
+
+**In business terms.** Give every account a wallet, start it empty, and make it
+impossible for the database to hold a negative one.
+
+```js
+// @ts-check
+'use strict';
+
+/** @param {import('knex').Knex} knex */
+exports.up = async (knex) => {
+  await knex.schema.alterTable('users', (table) => {
+    table.integer('credits').notNullable().defaultTo(0);
+  });
+
+  await knex.raw(`
+    ALTER TABLE users
+      ADD CONSTRAINT users_credits_non_negative
+      CHECK (credits >= 0)
+  `);
+};
+
+/** @param {import('knex').Knex} knex */
+exports.down = async (knex) => {
+  await knex.raw(
+    'ALTER TABLE users DROP CONSTRAINT users_credits_non_negative',
+  );
+
+  await knex.schema.alterTable('users', (table) => {
+    table.dropColumn('credits');
+  });
+};
+```
+
+**`DEFAULT 0` is what makes this an `ALTER TABLE` with no backfill**, exactly
+like `users.role` in Phase 2 slice 1. Existing rows get a valid balance for
+free, and the constraint can be added in the same migration because every row
+already satisfies it.
+
+**`CHECK (credits >= 0)` is the sibling of
+`CHECK (quantity_available >= 0)`.** Both say the same thing: a count of
+something real cannot be negative, and the database will refuse rather than
+trust the application. Slice 6 spends credits and slice 5 spends inventory, and
+these two constraints are what stand behind both.
+
+**This `down` is destructive**, like the role migration. Rolling back drops the
+column and every balance in it. Worth remembering before running `db:down` on
+anything that matters.
+
+**Same reason as `role` for keeping it on `users`.** A balance is one number per
+account, so a column, not a table. Section 12 of the brief covers why grants are
+not ledgered.
+
+## 2. Configuration
+
+`STARTING_CREDITS` joins `EnvironmentVariables`:
+
+```ts
+@Type(() => Number)
+@IsInt()
+@Min(0)
+@Max(1_000_000)
+STARTING_CREDITS: number;
+```
+
+and `app.config.ts`:
+
+```ts
+startingCredits: Number(requiredEnv('STARTING_CREDITS')),
+```
+
+plus a line in `.env` and `.env.example`. `STARTING_CREDITS=100` is a reasonable
+default: enough to buy a few tickets at the prices in the slice 2 examples.
+
+**Why the `app` namespace rather than a new one.** A fourth `registerAs` block
+for a single number is noise. If credits gain more configuration later — an
+expiry, a grant ceiling — they earn their own namespace then.
+
+**`@Min(0)` allows zero on purpose.** A deployment that wants new users to start
+empty and be granted explicitly should be able to say so without a code change.
+
+## 3. The balance appears on the user
+
+The entity gains one column:
+
+```ts
+@Column({ type: 'int', default: 0 })
+credits: number;
+```
+
+and `UserResponse` gains one field:
+
+```ts
+export interface UserResponse {
+  id: string;
+  email: string;
+  role: Role;
+  organizationId: string | null;
+  credits: number;
+}
+```
+
+**`user.response.spec.ts` will fail, and that is the test working.** It asserts
+the whole object with `toEqual` precisely so that a column added later cannot
+slip into or out of the response unnoticed. The comment in that file says so.
+Update the two expectations to include `credits`; do not weaken the assertion to
+`toMatchObject`.
+
+**Is the balance sensitive?** It is the caller's own balance on `GET /auth/me`,
+and the only other place a `UserResponse` is produced is registration and the
+admin grant. No route hands one user's response to a different user, so nothing
+leaks. Worth checking again in slice 5 if a reservation ever embeds its owner.
+
+## 4. The starting balance
+
+`UsersService.create` is the single place a user row is born — registration and
+`seed:admin` both go through it — so the balance is set there:
+
+```ts
+constructor(
+  @InjectRepository(User)
+  private readonly usersRepo: Repository<User>,
+  @Inject(appConfig.KEY)
+  private readonly appConfiguration: ConfigType<typeof appConfig>,
+) {}
+
+async create(
+  email: string,
+  passwordHash: string,
+  role: Role = Role.User,
+): Promise<User> {
+  const user = this.usersRepo.create({
+    email,
+    passwordHash,
+    role,
+    credits: this.appConfiguration.startingCredits,
+  });
+
+  return this.usersRepo.save(user);
+}
+```
+
+`UsersModule` adds `ConfigModule.forFeature(appConfig)`.
+
+**Setting it explicitly rather than leaning on the database default** is not
+redundant. `save()` returns the object it was handed plus whatever the driver
+sends back; a column filled in by a `DEFAULT` clause is not necessarily among
+them. Registration returns `toUserResponse(user)` immediately, so an unset
+`credits` would surface as `undefined` in the response body while the row in the
+database was correct — a confusing bug to chase. The database default still
+matters, for the migration's sake.
+
+## 5. The grant, and a contrast worth noticing
+
+**In business terms.** An administrator tops up an account. Two administrators
+doing it at the same moment must both land.
+
+```ts
+// Relative, so two concurrent grants both land.
+async grantCredits(id: string, amount: number): Promise<User> {
+  const { affected } = await this.usersRepo.increment(
+    { id },
+    'credits',
+    amount,
+  );
+
+  if (affected === 0) {
+    throw new NotFoundException(USER_NOT_FOUND);
+  }
+
+  const user = await this.findById(id);
+
+  if (user === null) {
+    throw new NotFoundException(USER_NOT_FOUND);
+  }
+
+  return user;
+}
+```
+
+`Repository.increment` is confirmed present in the installed TypeORM 1.1.0
+typings and emits `SET credits = credits + :value`.
+
+**This is the same statement shape slice 5 will deliberately get wrong**, and
+the difference is the whole point:
+
+| | Grant (slice 4) | Reserve (slice 5) |
+| --- | --- | --- |
+| SQL | `credits = credits + :n` | `quantity_available = quantity_available - :n` |
+| Atomic? | yes | yes |
+| Correct? | **yes** | **no** |
+
+An increment has no lower bound to cross, so atomicity is all it needs. A
+decrement does, and atomicity alone does not supply it — the row can still go
+negative, and only the `CHECK` catches it, as a `500`. What is missing is a
+**guard in the `WHERE`**, and adding it is Phase 4's one-line fix. Seeing the
+correct form here first makes the broken one in slice 5 much easier to read.
+
+**`affected === 0` is how a missing user is detected**, which is the same
+check-the-row-count pattern `renameForCaller` established in Phase 2. It costs
+nothing: the `UPDATE` had to run anyway, and a separate existence check first
+would be a second query and a race.
+
+**The re-read is for the response only.** Between the `UPDATE` and the `SELECT`
+another grant could land, so the balance returned may already be higher than
+this grant produced. That is fine — it is a display value, and it is never
+wrong, only possibly newer. Anything that must be exact will read inside a
+transaction, which is slice 6's problem.
+
+**Granting is not idempotent.** Two identical requests grant twice. A real
+system takes an idempotency key; recorded here as a known simplification rather
+than left to be discovered.
+
+**Nothing stops an admin granting to themselves.** Admins are trusted in this
+model, and inventing a separation-of-duties rule would be inventing a business
+rule. Named so it is a decision rather than an oversight.
+
+## 6. Where the endpoint lives, and the cycle it avoids
+
+**In business terms.** The route is `POST /users/:userId/credits`, so the
+obvious home is a controller in `UsersModule`.
+
+That does not work:
+
+```
+AuthModule  ──imports──▶  UsersModule
+UsersModule ──imports──▶  AuthModule     (for JwtAuthGuard / RolesGuard)
+```
+
+`@UseGuards` builds guards in the **controller's own module injector**, the
+lesson from Phase 2 slice 2, so a controller in `UsersModule` needs `AuthModule`
+imported there. `AuthModule` already imports `UsersModule`. `CLAUDE.md` is
+explicit: *"No circular module imports; if one appears, the boundary is wrong."*
+
+So a small module owns the endpoint:
+
+```ts
+@Module({
+  imports: [AuthModule, UsersModule],
+  controllers: [CreditsController],
+})
+export class CreditsModule {}
+```
+
+```
+CreditsModule ──▶ AuthModule ──▶ UsersModule
+      └──────────────────────────────▲
+```
+
+Acyclic. `UsersModule` stays what it has been since Phase 1: the only thing that
+writes the `users` table, with no HTTP surface of its own.
+
+**No `CreditsService`.** The controller calls `UsersService.grantCredits`
+directly, because a service that only forwards one call is a layer for its own
+sake. `grantCredits` belongs on `UsersService` for the same reason `setRole`
+does: writes to `users` stay in one place.
+
+## 7. The endpoint
+
+```ts
+export class GrantCreditsDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1_000_000)
+  amount: number;
+}
+```
+
+```ts
+@Controller('users/:userId/credits')
+@UseGuards(JwtAuthGuard, RolesGuard)
+export class CreditsController {
+  constructor(private readonly usersService: UsersService) {}
+
+  @Post()
+  @Roles(Role.Admin)
+  async grant(
+    @Param('userId', ParseUUIDPipe) userId: string,
+    @Body() dto: GrantCreditsDto,
+  ): Promise<UserResponse> {
+    return toUserResponse(
+      await this.usersService.grantCredits(userId, dto.amount),
+    );
+  }
+}
+```
+
+**`@Min(1)`** rejects a zero grant, which does nothing, and a negative one,
+which would be a deduction wearing a grant's name. Taking credits away is a
+different operation with different rules and it is not in scope.
+
+**`@Max(1_000_000)` is an overflow guard, not a policy.** `credits` is a
+Postgres `integer`, so it tops out at 2,147,483,647. A fat-fingered grant past
+that raises SQLSTATE `22003`, which nothing translates, so the client would see
+a `500`. The ceiling makes a single silly request a clean `400` instead.
+
+**A gap this leaves:** repeated grants can still sum past the limit and hit that
+`22003`. Closing it properly means either `bigint` or translating `22003` in
+`postgres-error.ts` the way `23505` and `23503` already are. Neither is needed
+for anything Phase 3 does; recorded so the `500` is not a surprise if it ever
+appears.
+
+**`ADMIN` only, so a plain customer gets `403`** and an unknown user id gets
+`404`. Wrong *kind* of account is `403`; a `404` here would be dishonest,
+because an admin is allowed to know whether an account exists.
+
+## 8. Tests
+
+`backend/test/credits.e2e-spec.ts`.
+
+**The starting balance**
+
+- a freshly registered user's response carries `credits` equal to
+  `STARTING_CREDITS`
+- `GET /auth/me` reports the same number
+- the row in the database agrees with the response
+
+**Granting**
+
+- unauthenticated `401`; a plain customer `403`; an `ORGANIZER` `403`
+- an admin grants, and the response shows the new balance
+- two grants **accumulate** rather than overwrite
+- an unknown user id returns `404`, a malformed one `400`
+- `amount: 0`, `amount: -5` and `amount: 1.5` all return `400`
+- a body carrying `credits` instead of `amount` returns `400`
+
+**The constraint, not the code**
+
+- a raw `UPDATE users SET credits = -1` is refused by the database
+
+**Unit**
+
+- `user.response.spec.ts` updated: both `toEqual` assertions now include
+  `credits`, and the assertion stays whole-object
+
+## 9. How this gets verified
+
+1. `typecheck`, `typecheck:db`, `lint`, `build` clean.
+2. `\d users`: the `credits` column, its default, and
+   `users_credits_non_negative`.
+3. `db:down` then `db:up` — and **`seed:admin` re-run afterwards is not enough
+   here**, because the rollback drops balances for every user, not just the
+   admin. Same destructive-`down` note as the role migration.
+4. Full unit and e2e suites green.
+5. Boot with `STARTING_CREDITS` missing, and confirm the process refuses to
+   start with a readable report rather than defaulting to something.
+
+## 10. Carried forward
+
+- **Grants are not ledgered.** `payments` in slice 6 records only what
+  reservations consumed, so a balance cannot be reconciled against its history.
+  Deliberate, per section 12 of the brief.
+- **No idempotency key** on the grant.
+- **`integer` overflow** on accumulated grants is untranslated.
+- **The second hot row now exists.** From slice 6 a single confirm touches both
+  `users.credits` and `ticket_types.quantity_available`. `CLAUDE.md` already
+  flags that consistent lock ordering is what keeps that from deadlocking, and
+  this is the slice where the second of the two rows appeared.

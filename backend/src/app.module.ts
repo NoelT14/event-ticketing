@@ -12,6 +12,7 @@ import { HealthModule } from './health/health.module.js';
 import { authConfig } from './config/auth.config.js';
 import { OrganizationModule } from './organization/organization.module.js';
 import { EventModule } from './event/event.module.js';
+import { TicketTypeModule } from './ticket-type/ticket-type.module.js';
 
 @Module({
   imports: [
@@ -35,6 +36,7 @@ import { EventModule } from './event/event.module.js';
     AuthModule,
     OrganizationModule,
     EventModule,
+    TicketTypeModule,
   ],
   providers: [
     {

@@ -13,6 +13,7 @@ import { isForeignKeyViolation } from '../database/postgres-error.js';
 import { canReach } from '../organization/organization.service.js';
 import { EventStatus } from './events-status.js';
 import { Role } from '../users/role.js';
+import { TicketType } from '../ticket-type/ticket-type.entity.js';
 
 const EVENT_NOT_FOUND = 'Event not found';
 const ORGANIZATION_NOT_FOUND = 'Organization not found';
@@ -23,7 +24,9 @@ export class EventService {
   constructor(
     @InjectRepository(Event)
     private readonly eventsRepo: Repository<Event>,
-  ) {}
+    @InjectRepository(TicketType)
+    private readonly ticketTypesRepo: Repository<TicketType>,
+  ) { }
 
   async createForOganizer(
     dto: CreateEventDto,
@@ -100,6 +103,12 @@ export class EventService {
 
     if (event.status === EventStatus.Published) {
       throw new ConflictException('Event is already published');
+    }
+
+    const tierCount = await this.ticketTypesRepo.countBy({ eventId: event.id });
+
+    if (tierCount === 0) {
+      throw new ConflictException('Cannot publish an event with no ticket types');
     }
 
     event.status = EventStatus.Published;
