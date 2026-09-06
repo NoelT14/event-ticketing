@@ -11,8 +11,8 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
    database, architecture, and operations tracks). Read the section for the current phase before
    starting it.
 3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
-   and the slice-by-slice plan. `docs/PHASE_2.md` is the current one; `docs/PHASE_1.md` is the
-   completed record.
+   and the slice-by-slice plan. `docs/PHASE_3.md` is the current one; `docs/PHASE_1.md` and
+   `docs/PHASE_2.md` are the completed records.
 
 ### Amendments to the spec (agreed 2026-08-29)
 
@@ -261,11 +261,15 @@ No circular module imports; if one appears, the boundary is wrong.
 
 ## Open questions (resolve at the named phase, do not guess)
 
+**Phase 3's eight questions were answered on 2026-09-06** and are recorded in section 10 of
+`docs/PHASE_3.md`. The two below are now settled there: inventory is a **counter**, and credits come
+from a **starting balance plus an `ADMIN` grant**.
+
 - **Phase 2/3:** User to Organization cardinality. Default proposal: a user belongs to at most one
   organization (`users.organization_id`, nullable); an ORGANIZER belongs to exactly one; ADMIN is
   global. Who creates organizations and how a user becomes ORGANIZER must be confirmed.
-- **Phase 3:** how credits are granted (fixed starting balance, admin grant, or a simulated top-up).
-- **Phase 3:** whether TicketType inventory is a single counter or per-seat rows (affects Phase 4).
+- ~~**Phase 3:** how credits are granted~~ resolved: starting balance plus `ADMIN` grant.
+- ~~**Phase 3:** counter or per-seat inventory~~ resolved: a counter on the ticket type.
 
 ## Phase status
 
@@ -308,6 +312,38 @@ Three things worth carrying forward:
 Deliberately still open: no login form on the frontend (Phase 2), no rate limiting until Redis in
 Phase 5, `users.role` in Phase 2 via `ALTER TABLE`, and the access token stays unrevocable for up
 to 15 minutes.
+
+### PHASE 3 — in progress (started 2026-09-06)
+
+Events and tickets. Reasoning and the slice record are in `docs/PHASE_3.md`. Six slices planned.
+
+**Slice 1 done (2026-09-06):** the `events` table with `DRAFT`/`PUBLISHED`, scoped writes through
+`organization_id`, and publish. 39 unit and 80 e2e tests green. Two findings worth carrying:
+- **A wrong import path to a dual-build package silently splits decorator registration.**
+  `ManyToOne` was imported from `typeorm/browser`, which resolves and works, but has its own
+  `getMetadataArgsStorage`. The relation registered into a store the Node runtime never reads, so it
+  did not exist as far as TypeORM was concerned. Nothing in typecheck, lint or boot noticed. Always
+  import TypeORM decorators from `typeorm`.
+- **`canReach` returns true for an ADMIN against any id, including one that does not exist.** That
+  turned an admin creating an event in a missing organization into a 500. Fixed by translating the
+  foreign key violation (`isForeignKeyViolation`, SQLSTATE 23503) rather than checking first, which
+  would be a check-then-act race.
+
+Decisions taken 2026-09-06: inventory is a **counter** on the ticket type, not per-seat rows;
+`PENDING` reservations **hold** inventory; one ticket type per reservation; credits come from a
+starting balance plus an `ADMIN` grant; events have `DRAFT`/`PUBLISHED`; **browsing is public**; and
+event creation is `POST /organizations/:id/events` so the organization id is never in a body.
+
+**Two deliberate risks, both recorded rather than accidental:**
+- **Public browsing exists before rate limiting does.** Redis and a limiter arrive in Phase 5, and
+  this endpoint is the concrete reason they are needed. Pagination with a hard maximum is mandatory
+  from the first commit.
+- **Phase 3's reservation decrement is deliberately racy**, so Phase 4 measures a real failure
+  rather than describing one. It must be the *relative* form
+  (`SET quantity_available = quantity_available - :n` with no guard), which trips
+  `CHECK (quantity_available >= 0)` and fails loudly; the read-then-write-absolute form would
+  oversell **silently** because the constraint never fires. The naive line carries a comment naming
+  Phase 4.
 
 ### PHASE 2 — complete (2026-09-06)
 

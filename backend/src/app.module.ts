@@ -11,6 +11,7 @@ import { DatabaseModule } from './database/database.module.js';
 import { HealthModule } from './health/health.module.js';
 import { authConfig } from './config/auth.config.js';
 import { OrganizationModule } from './organization/organization.module.js';
+import { EventModule } from './event/event.module.js';
 
 @Module({
   imports: [
@@ -33,6 +34,7 @@ import { OrganizationModule } from './organization/organization.module.js';
     // UsersModule arrives through AuthModule
     AuthModule,
     OrganizationModule,
+    EventModule,
   ],
   providers: [
     {

@@ -1,6 +1,7 @@
 import { QueryFailedError } from 'typeorm';
 
 const UNIQUE_VIOLATION = '23505';
+const FOREIGN_KEY_VIOLATION = '23503';
 
 interface PostgresDriverError {
   code: string;
@@ -17,7 +18,11 @@ function isPostgresDriverError(value: unknown): value is PostgresDriverError {
   return typeof candidate.code === 'string';
 }
 
-export function isUniqueViolation(error: unknown, constraint: string): boolean {
+function violates(
+  error: unknown,
+  sqlState: string,
+  constraint: string,
+): boolean {
   if (!(error instanceof QueryFailedError)) {
     return false;
   }
@@ -26,7 +31,18 @@ export function isUniqueViolation(error: unknown, constraint: string): boolean {
 
   return (
     isPostgresDriverError(driverError) &&
-    driverError.code === UNIQUE_VIOLATION &&
+    driverError.code === sqlState &&
     driverError.constraint === constraint
   );
+}
+
+export function isUniqueViolation(error: unknown, constraint: string): boolean {
+  return violates(error, UNIQUE_VIOLATION, constraint);
+}
+
+export function isForeignKeyViolation(
+  error: unknown,
+  constraint: string,
+): boolean {
+  return violates(error, FOREIGN_KEY_VIOLATION, constraint);
 }

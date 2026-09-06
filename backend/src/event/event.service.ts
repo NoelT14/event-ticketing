@@ -1,0 +1,129 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { FindOptionsWhere, Repository } from 'typeorm';
+import { Event } from './event.entity.js';
+import { CreateEventDto, UpdateEventDto } from './dto/event.dto.js';
+import { AuthenticatedUser } from '../auth/authenticated-request.js';
+import { isForeignKeyViolation } from '../database/postgres-error.js';
+import { canReach } from '../organization/organization.service.js';
+import { EventStatus } from './events-status.js';
+import { Role } from '../users/role.js';
+
+const EVENT_NOT_FOUND = 'Event not found';
+const ORGANIZATION_NOT_FOUND = 'Organization not found';
+const ORGANIZATION_FK = 'events_organization_id_foreign';
+
+@Injectable()
+export class EventService {
+  constructor(
+    @InjectRepository(Event)
+    private readonly eventsRepo: Repository<Event>,
+  ) {}
+
+  async createForOganizer(
+    dto: CreateEventDto,
+    caller: AuthenticatedUser,
+    organizationId: string,
+  ): Promise<Event> {
+    if (!canReach(organizationId, caller)) {
+      throw new NotFoundException(ORGANIZATION_NOT_FOUND);
+    }
+
+    assertDateOrder(dto.startsAt, dto.endsAt);
+
+    try {
+      return await this.eventsRepo.save(
+        this.eventsRepo.create({
+          organizationId,
+          name: dto.name,
+          description: dto.description ?? null,
+          startsAt: dto.startsAt,
+          endsAt: dto.endsAt,
+          status: EventStatus.Draft,
+        }),
+      );
+    } catch (error) {
+      // canReach passes an ADMIN through for any id, including one that does
+      // not exist. Let the foreign key decide rather than checking first,
+      // which would be a race.
+      if (isForeignKeyViolation(error, ORGANIZATION_FK)) {
+        throw new NotFoundException(ORGANIZATION_NOT_FOUND);
+      }
+
+      throw error;
+    }
+  }
+
+  async findforCaller(id: string, caller: AuthenticatedUser): Promise<Event> {
+    const event = await this.eventsRepo.findOne({
+      where: this.findScopeFor(id, caller),
+    });
+
+    if (event === null) {
+      throw new NotFoundException(EVENT_NOT_FOUND);
+    }
+    return event;
+  }
+
+  async updateForCaller(
+    id: string,
+    caller: AuthenticatedUser,
+    dto: UpdateEventDto,
+  ): Promise<Event> {
+    const event = await this.findforCaller(id, caller);
+
+    const startsAt = dto.startsAt ?? event.startsAt;
+    const endsAt = dto.endsAt ?? event.endsAt;
+
+    assertDateOrder(startsAt, endsAt);
+
+    Object.assign(event, {
+      name: dto.name ?? event.name,
+      description: dto.description ?? event.description,
+      startsAt,
+      endsAt,
+    });
+
+    return this.eventsRepo.save(event);
+  }
+
+  async publishForCaller(
+    id: string,
+    caller: AuthenticatedUser,
+  ): Promise<Event> {
+    const event = await this.findforCaller(id, caller);
+
+    if (event.status === EventStatus.Published) {
+      throw new ConflictException('Event is already published');
+    }
+
+    event.status = EventStatus.Published;
+
+    return this.eventsRepo.save(event);
+  }
+
+  private findScopeFor(
+    id: string,
+    caller: AuthenticatedUser,
+  ): FindOptionsWhere<Event> {
+    if (caller.role === Role.Admin) {
+      return { id };
+    }
+    if (caller.organizationId === null) {
+      throw new NotFoundException(EVENT_NOT_FOUND);
+    }
+
+    return { id, organizationId: caller.organizationId };
+  }
+}
+
+function assertDateOrder(startsAt: Date, endsAt: Date): void {
+  if (endsAt.getTime() <= startsAt.getTime()) {
+    throw new BadRequestException('endsAt must be after startsAt');
+  }
+}
