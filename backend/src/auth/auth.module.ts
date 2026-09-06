@@ -45,4 +45,4 @@ import { RolesGuard } from './roles.guard.js';
   ],
   exports: [JwtAuthGuard, RolesGuard, AccessTokenService, UsersModule],
 })
-export class AuthModule { }
+export class AuthModule {}

@@ -309,11 +309,16 @@ Deliberately still open: no login form on the frontend (Phase 2), no rate limiti
 Phase 5, `users.role` in Phase 2 via `ALTER TABLE`, and the access token stays unrevocable for up
 to 15 minutes.
 
-### PHASE 2 — in progress (started 2026-08-30)
+### PHASE 2 — complete (2026-09-06)
 
-Authorization and resource ownership. Design brief written in `docs/PHASE_2.md`; **no code yet, and
-blocked**. Five questions in section 11 of that document have to be answered before the slice plan
-can be finalised, because answering them wrong means inventing business rules.
+Authorization and resource ownership. Reasoning and the slice-by-slice record are in
+`docs/PHASE_2.md`.
+
+**Summary.** All three slices done: `users.role` with a `CHECK`, a seeded first
+admin, organizations with one-per-user membership, `@Roles` + `RolesGuard`, and ownership scoping.
+39 unit and 59 e2e tests green. The rule that carries forward to every `:id` route: **403 for the
+wrong kind of account, 404 for an object that is not yours**, because a 403 there would confirm the
+object exists. `PermissionsGuard` was deliberately not built.
 
 **Slice 1 done (2026-09-05):** `users.role` via `ALTER TABLE` with a `CHECK` constraint, the `Role`
 enum, `role` on every user response, and `npm run seed:admin` for the first admin. 33 unit and 34
@@ -321,6 +326,11 @@ e2e tests green. Two findings recorded in `docs/PHASE_2.md`: the configured `ADM
 shorter than `RegisterDto` allows, so the password policy now lives in one place
 (`src/auth/password-policy.ts`) used by both the DTO and the script; and rolling this migration back
 is **destructive**, because `down` drops the column, so `seed:admin` must be re-run afterwards.
+
+**Slice 2 and 3 (2026-09-06):** organizations, `@Roles`/`RolesGuard`, and ownership scoping.
+Applying slice 2 found three failures that stopped the app booting, all the same root cause worth
+remembering: **`@UseGuards` constructs guards in the controller's own module injector**, so a guard's
+dependencies must be reachable from there, not just from the module that defines the guard.
 
 Decisions confirmed by the owner on 2026-08-30, now locked:
 - **Role and organization are looked up per request, not carried in the JWT.** Phase 1 accepted a

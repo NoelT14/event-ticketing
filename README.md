@@ -9,11 +9,11 @@ Built as a **modular monolith**. Phases are defined in
 decisions and current phase live in [`CLAUDE.md`](CLAUDE.md). Per-phase design
 reasoning lives in `docs/PHASE_<n>.md`.
 
-**Status: Phase 2 in progress.** Authentication works end to end: registration,
-login, a protected route, refresh with rotation and reuse detection, and logout.
-Users now carry a role (`USER`, `ORGANIZER`, `ADMIN`), reported by `/auth/me` and
-looked up per request rather than carried in the token. Role enforcement and
-organizations are next. No events or tickets yet (Phase 3).
+**Status: Phase 2 complete.** Authentication works end to end, and so does
+authorization: roles (`USER`, `ORGANIZER`, `ADMIN`) looked up per request rather
+than carried in the token, organizations with one-per-user membership, and
+ownership scoping that gives `403` for the wrong kind of account and `404` for
+an object that is not yours. No events or tickets yet (Phase 3).
 
 ## Stack
 
@@ -95,7 +95,15 @@ All routes are under `/api/v1`.
 | `POST` | `/auth/login` | none | `200` with `{ accessToken, expiresIn }`, plus the refresh cookie |
 | `POST` | `/auth/refresh` | refresh cookie | Rotate the refresh token, return a new access token |
 | `POST` | `/auth/logout` | refresh cookie | `204`. Revokes the token family, clears the cookie |
-| `GET` | `/auth/me` | `Authorization: Bearer` | The caller's own `{ id, email, role }` |
+| `GET` | `/auth/me` | `Authorization: Bearer` | The caller's own `{ id, email, role, organizationId }` |
+| `POST` | `/organizations` | `ADMIN` | Create one. `201`, or `409` if the name is taken |
+| `POST` | `/organizations/:id/organizers` | `ADMIN` | `204`. Attaches a user and promotes them to `ORGANIZER` |
+| `GET` | `/organizations/:id` | `ADMIN`, or a member | `200`, or `404` if it is not yours |
+| `PATCH` | `/organizations/:id` | `ADMIN`, or that organization's `ORGANIZER` | `200`, or `404` if it is not yours |
+
+On the `:id` routes, `403` means the wrong kind of account and `404` means the
+object is not yours. They are different on purpose: a `403` there would confirm
+the organization exists.
 
 The access token is returned in the body and belongs in memory on the client.
 The refresh token is an opaque value in an `HttpOnly`, `Secure`,
@@ -109,8 +117,8 @@ Run from `backend/`:
 | --- | --- |
 | `npm run start:dev` | API with watch mode |
 | `npm run build` | Compile to `dist/` |
-| `npm test` | Unit tests (33) |
-| `npm run test:e2e` | End-to-end tests (34). **Needs Postgres running** |
+| `npm test` | Unit tests (39) |
+| `npm run test:e2e` | End-to-end tests (59). **Needs Postgres running** |
 | `npm run lint` | oxlint |
 | `npm run typecheck` | Type-check the app |
 | `npm run typecheck:db` | Type-check `knexfile.cjs` and the migrations |
