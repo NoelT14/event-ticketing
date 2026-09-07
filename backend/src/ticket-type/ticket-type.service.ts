@@ -19,22 +19,19 @@ import { isUniqueViolation } from '../database/postgres-error.js';
 const TICKET_TYPE_NOT_FOUND = 'Ticket type not found';
 const NAME_UNIQUE_INDEX = 'ticket_types_event_id_name_unique';
 
-
 @Injectable()
 export class TicketTypeService {
   constructor(
     @InjectRepository(TicketType)
     private readonly ticketTypesRepo: Repository<TicketType>,
     private readonly eventService: EventService,
-  ) { }
-
+  ) {}
 
   async createForEvent(
     eventId: string,
     caller: AuthenticatedUser,
     dto: CreateTicketTypeDto,
   ): Promise<TicketType> {
-
     const event = await this.eventService.findforCaller(eventId, caller);
 
     try {
@@ -44,19 +41,17 @@ export class TicketTypeService {
           name: dto.name,
           priceCredits: dto.priceCredits,
           quantityTotal: dto.quantityTotal,
-          quantityAvailable: dto.quantityTotal
-        })
-      )
+          quantityAvailable: dto.quantityTotal,
+        }),
+      );
       return ticket;
-    }
-    catch (error: unknown) {
+    } catch (error: unknown) {
       if (isUniqueViolation(error, NAME_UNIQUE_INDEX)) {
         throw new ConflictException('Ticket type name already taken');
       }
 
       throw error;
     }
-
   }
 
   // Section 5. Scoped read, then the capacity arithmetic:
@@ -67,10 +62,9 @@ export class TicketTypeService {
     caller: AuthenticatedUser,
     dto: UpdateTicketTypeDto,
   ): Promise<TicketType> {
-
-    const ticketType = await this.ticketTypesRepo.findOne(
-      { where: this.scopeFor(id, caller) }
-    )
+    const ticketType = await this.ticketTypesRepo.findOne({
+      where: this.scopeFor(id, caller),
+    });
     if (ticketType === null) {
       throw new NotFoundException(TICKET_TYPE_NOT_FOUND);
     }
@@ -98,9 +92,7 @@ export class TicketTypeService {
 
       throw error;
     }
-
   }
-
 
   private scopeFor(
     id: string,
@@ -114,6 +106,6 @@ export class TicketTypeService {
       throw new NotFoundException(TICKET_TYPE_NOT_FOUND);
     }
 
-    return { id, event: { organizationId: caller.organizationId } }
+    return { id, event: { organizationId: caller.organizationId } };
   }
 }

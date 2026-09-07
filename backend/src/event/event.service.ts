@@ -26,7 +26,7 @@ export class EventService {
     private readonly eventsRepo: Repository<Event>,
     @InjectRepository(TicketType)
     private readonly ticketTypesRepo: Repository<TicketType>,
-  ) { }
+  ) {}
 
   async createForOganizer(
     dto: CreateEventDto,
@@ -108,7 +108,9 @@ export class EventService {
     const tierCount = await this.ticketTypesRepo.countBy({ eventId: event.id });
 
     if (tierCount === 0) {
-      throw new ConflictException('Cannot publish an event with no ticket types');
+      throw new ConflictException(
+        'Cannot publish an event with no ticket types',
+      );
     }
 
     event.status = EventStatus.Published;
@@ -128,6 +130,54 @@ export class EventService {
     }
 
     return { id, organizationId: caller.organizationId };
+  }
+
+  async listPublished(
+    limit: number,
+    offset: number,
+  ): Promise<[Event[], number]> {
+    return this.eventsRepo.findAndCount({
+      where: { status: EventStatus.Published },
+      order: { startsAt: 'ASC', id: 'ASC' },
+      take: limit,
+      skip: offset,
+    });
+  }
+
+  async findPublishedById(id: string): Promise<Event> {
+    const event = await this.eventsRepo.findOne({
+      where: { id, status: EventStatus.Published },
+    });
+    if (event === null) {
+      throw new NotFoundException(EVENT_NOT_FOUND);
+    }
+
+    return event;
+  }
+
+  async listTicketTypes(eventId: string): Promise<TicketType[]> {
+    return this.ticketTypesRepo.find({
+      where: { eventId },
+      order: { priceCredits: 'ASC', name: 'ASC' },
+    });
+  }
+
+  async listForOrganization(
+    organizationId: string,
+    caller: AuthenticatedUser,
+    limit: number,
+    offset: number,
+  ): Promise<[Event[], number]> {
+    if (!canReach(organizationId, caller)) {
+      throw new NotFoundException(ORGANIZATION_NOT_FOUND);
+    }
+
+    return this.eventsRepo.findAndCount({
+      where: { organizationId },
+      order: { startsAt: 'ASC', id: 'ASC' },
+      take: limit,
+      skip: offset,
+    });
   }
 }
 

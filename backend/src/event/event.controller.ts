@@ -1,10 +1,12 @@
 import {
   Body,
   Controller,
+  Get,
   Param,
   ParseUUIDPipe,
   Patch,
   Post,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { EventService } from './event.service.js';
@@ -16,13 +18,43 @@ import { EventResponse, toEventResponse } from './dto/event-response.dto.js';
 import { UpdateEventDto } from './dto/event.dto.js';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { RolesGuard } from '../auth/roles.guard.js';
+import { paginated, Paginated } from '../common/types/paginated.js';
+import { PaginationQueryDto } from '../common/dto/pagination-query.dto.js';
+import {
+  EventDetailsResponse,
+  toEventDetailsReponse,
+} from './dto/event-details-response.dto.js';
 
 @Controller('events')
-@UseGuards(JwtAuthGuard, RolesGuard)
 export class EventController {
   constructor(private readonly eventService: EventService) {}
 
+  @Get()
+  async list(
+    @Query() dto: PaginationQueryDto,
+  ): Promise<Paginated<EventResponse>> {
+    const [events, total] = await this.eventService.listPublished(
+      dto.limit,
+      dto.offset,
+    );
+
+    return paginated(events.map(toEventResponse), total, dto);
+  }
+
+  @Get(':id')
+  async findOne(
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<EventDetailsResponse> {
+    const event = await this.eventService.findPublishedById(id);
+
+    return toEventDetailsReponse(
+      event,
+      await this.eventService.listTicketTypes(event.id),
+    );
+  }
+
   @Patch(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.Organizer, Role.Admin)
   async update(
     @Param('id', ParseUUIDPipe) id: string,
@@ -35,6 +67,7 @@ export class EventController {
   }
 
   @Post(':id/publish')
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.Organizer, Role.Admin)
   async publish(
     @Param('id', ParseUUIDPipe) id: string,

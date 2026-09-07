@@ -74,6 +74,15 @@ describe('Events (e2e)', () => {
     return response.body.id;
   }
 
+  // Slice 2 made a tier a precondition of publishing.
+  async function addTier(eventId: string, token: string): Promise<void> {
+    await request(app.getHttpServer())
+      .post(`/api/v1/events/${eventId}/ticket-types`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ name: 'General', priceCredits: 25, quantityTotal: 100 })
+      .expect(201);
+  }
+
   async function rowOf(
     id: string,
   ): Promise<{ name: string; status: string } | undefined> {
@@ -96,7 +105,7 @@ describe('Events (e2e)', () => {
 
   beforeEach(async () => {
     await dataSource.query(
-      'TRUNCATE TABLE events, users, organizations CASCADE',
+      'TRUNCATE TABLE ticket_types, events, users, organizations CASCADE',
     );
 
     adminToken = await registerAndLogin('admin@example.com', 'ADMIN');
@@ -284,6 +293,7 @@ describe('Events (e2e)', () => {
   describe('POST /events/:id/publish', () => {
     it('moves a DRAFT to PUBLISHED', async () => {
       const id = await createEventIn(organizationA, organizerToken);
+      await addTier(id, organizerToken);
 
       const response = await request(app.getHttpServer())
         .post(`/api/v1/events/${id}/publish`)
@@ -296,6 +306,7 @@ describe('Events (e2e)', () => {
 
     it('refuses to publish twice with 409', async () => {
       const id = await createEventIn(organizationA, organizerToken);
+      await addTier(id, organizerToken);
 
       await request(app.getHttpServer())
         .post(`/api/v1/events/${id}/publish`)

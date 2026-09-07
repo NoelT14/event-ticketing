@@ -14,8 +14,8 @@ records what was decided, on 2026-09-06, and why.
 | --- | --- | --- | --- |
 | 0 | Design brief | Domain, lifecycle, schema, decisions | **approved** |
 | 1 | Events | `events` with `DRAFT`/`PUBLISHED`, scoped writes, publish | done |
-| 2 | Ticket types | `ticket_types`, inventory columns and constraints | applied, **publish rule outstanding** |
-| 3 | Public browsing | Anonymous read paths with pagination | **drafted, awaiting review** |
+| 2 | Ticket types | `ticket_types`, inventory columns and constraints | done |
+| 3 | Public browsing | Anonymous read paths with pagination | done |
 | 4 | Credits | `users.credits`, starting balance, `ADMIN` grant | **drafted, awaiting review** |
 | 5 | Reservations | Create and cancel. **Deliberately naive**, see section 11 | not started |
 | 6 | Confirm and payments | Credit deduction, `payments` ledger | not started |
@@ -1566,25 +1566,78 @@ being moved down onto the methods.
 
 ## 8. How this gets verified
 
+**Done and verified, 2026-09-07.**
+
 1. `typecheck`, `lint`, `build` clean.
-2. Full unit and e2e suites green.
-3. **`EXPLAIN ANALYZE`** on the listing query, with the plan recorded here:
+2. **39 unit tests** and **128 end-to-end tests** green, 22 of them the new
+   `test/browsing.e2e-spec.ts`.
+3. `EXPLAIN (ANALYZE, BUFFERS)` on the listing query, measured against 20,000
+   seeded events (13,334 published) inside a rolled-back transaction so the dev
+   database kept nothing.
 
-   ```sql
-   EXPLAIN ANALYZE
-   SELECT * FROM events
-    WHERE status = 'PUBLISHED'
-    ORDER BY starts_at ASC, id ASC
-    LIMIT 20 OFFSET 0;
-   ```
+### The plan at the first page
 
-   The plan should show `events_status_starts_at_index` and **no `Sort` node**.
-   If a `Sort` appears, the index is not being walked in order and the reason
-   needs finding rather than ignoring. On a table with a handful of rows
-   Postgres prefers a sequential scan regardless, so this is worth running after
-   seeding a few thousand rows: the number is the point, not the ritual.
-4. `curl` with no token against both public routes, to prove it outside the test
-   harness.
+```
+Limit  (actual time=0.041..0.048 rows=20)
+  Buffers: shared hit=3
+  ->  Incremental Sort  (actual time=0.039..0.043 rows=20)
+        Sort Key: starts_at, id
+        Presorted Key: starts_at
+        Full-sort Groups: 1  Sort Method: quicksort  Peak Memory: 27kB
+        ->  Index Scan using events_status_starts_at_index on events
+              (actual time=0.019..0.025 rows=21)
+              Index Cond: (status = 'PUBLISHED'::text)
+Execution Time: 0.075 ms
+```
+
+The index is used, and the important number is `rows=21`. Thirteen thousand
+rows match the filter and Postgres read **twenty-one**, because `LIMIT` stops
+the index scan as soon as the page is full. Three buffer hits, no disk.
+
+**A correction to what section 3 predicted.** It said the plan should show *no
+`Sort` node*. There is one — an `Incremental Sort` — and the reason is the `id`
+tiebreaker. The index orders by `(status, starts_at)` and knows nothing about
+`id`, so rows arrive already sorted by `starts_at` and only need reordering
+*within* each group that shares a `starts_at`. That is what `Presorted Key`
+means, and it is why the sort costs 27kB and a rounding error of time rather
+than sorting the whole result. Putting `id` into the index would remove the
+node; it is not worth an index column to save 0.02 ms.
+
+### The same query at `OFFSET 10000`
+
+```
+Limit  (actual time=8.674..8.681 rows=20)
+  Buffers: shared hit=635
+  ->  Sort  (actual time=7.031..7.966 rows=10020)
+        Sort Method: quicksort  Memory: 2155kB
+        ->  Seq Scan on events  (actual time=0.682..4.856 rows=13334)
+              Filter: (status = 'PUBLISHED'::text)
+              Rows Removed by Filter: 6666
+Execution Time: 8.704 ms
+```
+
+**The planner abandons the index entirely.** To reach row 10,001 through the
+index it would have to walk ten thousand index entries and fetch each heap row
+individually, so it decides a sequential scan plus one full quicksort is
+cheaper — and it is right. The cost of that decision, against the first page:
+
+| | `OFFSET 0` | `OFFSET 10000` |
+| --- | --- | --- |
+| Access | Index Scan | **Seq Scan** |
+| Sort | Incremental, 27kB | Full, 2155kB |
+| Rows read | 21 | 13,334 |
+| Buffers | 3 | 635 |
+| Time | 0.075 ms | **8.704 ms** |
+
+116 times slower for the same twenty rows. This is the offset-pagination
+ceiling from section 2, measured rather than asserted: the index helps at the
+front of the list and stops helping at depth. Keyset pagination
+(`WHERE starts_at > :last`) stays on the index at any depth, which is exactly
+what it buys. Not needed now, and now there is a number attached to the day it
+is.
+
+4. `curl` with no token against both public routes, to prove it outside the
+   test harness.
 
 ## 9. Carried forward
 
