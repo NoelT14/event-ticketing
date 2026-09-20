@@ -17,8 +17,8 @@ records what was decided, on 2026-09-06, and why.
 | 2 | Ticket types | `ticket_types`, inventory columns and constraints | done |
 | 3 | Public browsing | Anonymous read paths with pagination | done |
 | 4 | Credits | `users.credits`, starting balance, `ADMIN` grant | **drafted, awaiting review** |
-| 5 | Reservations | Create and cancel. **Deliberately naive**, see section 11 | not started |
-| 6 | Confirm and payments | Credit deduction, `payments` ledger | not started |
+| 5 | Reservations | Create and cancel. **Deliberately naive**, see section 11 | **drafted, awaiting review** |
+| 6 | Confirm and payments | Credit deduction, `payments` ledger | **drafted, awaiting review** |
 
 ---
 
@@ -2045,3 +2045,851 @@ because an admin is allowed to know whether an account exists.
   `users.credits` and `ticket_types.quantity_available`. `CLAUDE.md` already
   flags that consistent lock ordering is what keeps that from deadlocking, and
   this is the slice where the second of the two rows appeared.
+
+
+---
+
+# Slice 5 — Reservations
+
+**Drafted, awaiting review.** Nothing below is in the project yet.
+
+## What ships
+
+- Migration 8: `reservations`.
+- `POST /reservations`, `GET /reservations`, `POST /reservations/:id/cancel`.
+- `RESERVATION_TTL_MINUTES` in the environment.
+- The **deliberately naive decrement** from section 11, marked in the code.
+
+## 1. Migration 8
+
+```js
+// @ts-check
+'use strict';
+
+/** @param {import('knex').Knex} knex */
+exports.up = async (knex) => {
+  await knex.schema.createTable('reservations', (table) => {
+    table.uuid('id').primary().defaultTo(knex.raw('gen_random_uuid()'));
+
+    table
+      .uuid('user_id')
+      .notNullable()
+      .references('id')
+      .inTable('users')
+      .onDelete('RESTRICT');
+
+    table
+      .uuid('ticket_type_id')
+      .notNullable()
+      .references('id')
+      .inTable('ticket_types')
+      .onDelete('RESTRICT');
+
+    table.integer('quantity').notNullable();
+    table.text('status').notNullable().defaultTo('PENDING');
+    table.timestamp('expires_at', { useTz: true }).notNullable();
+
+    table
+      .timestamp('created_at', { useTz: true })
+      .notNullable()
+      .defaultTo(knex.fn.now());
+    table
+      .timestamp('updated_at', { useTz: true })
+      .notNullable()
+      .defaultTo(knex.fn.now());
+
+    table.index(['user_id'], 'reservations_user_id_index');
+    table.index(['status', 'expires_at'], 'reservations_status_expires_at_index');
+  });
+
+  await knex.raw(`
+    ALTER TABLE reservations
+      ADD CONSTRAINT reservations_quantity_positive
+      CHECK (quantity > 0)
+  `);
+
+  await knex.raw(`
+    ALTER TABLE reservations
+      ADD CONSTRAINT reservations_status_check
+      CHECK (status IN ('PENDING', 'CONFIRMED', 'EXPIRED', 'CANCELLED'))
+  `);
+};
+
+/** @param {import('knex').Knex} knex */
+exports.down = async (knex) => {
+  await knex.raw(
+    'ALTER TABLE reservations DROP CONSTRAINT reservations_status_check',
+  );
+  await knex.raw(
+    'ALTER TABLE reservations DROP CONSTRAINT reservations_quantity_positive',
+  );
+
+  await knex.schema.dropTable('reservations');
+};
+```
+
+## 2. `src/reservation/reservation-status.ts`
+
+```ts
+export enum ReservationStatus {
+  Pending = 'PENDING',
+  Confirmed = 'CONFIRMED',
+  Expired = 'EXPIRED',
+  Cancelled = 'CANCELLED',
+}
+```
+
+## 3. `src/reservation/reservation.entity.ts`
+
+```ts
+import {
+  Column,
+  CreateDateColumn,
+  Entity,
+  JoinColumn,
+  ManyToOne,
+  PrimaryGeneratedColumn,
+  UpdateDateColumn,
+} from 'typeorm';
+import { TicketType } from '../ticket-type/ticket-type.entity.js';
+import { User } from '../users/user.entity.js';
+import { ReservationStatus } from './reservation-status.js';
+
+@Entity('reservations')
+export class Reservation {
+  @PrimaryGeneratedColumn('uuid')
+  id: string;
+
+  @Column({ type: 'uuid', name: 'user_id' })
+  userId: string;
+
+  @ManyToOne(() => User, { onDelete: 'RESTRICT', nullable: false })
+  @JoinColumn({ name: 'user_id' })
+  user: User;
+
+  @Column({ type: 'uuid', name: 'ticket_type_id' })
+  ticketTypeId: string;
+
+  @ManyToOne(() => TicketType, { onDelete: 'RESTRICT', nullable: false })
+  @JoinColumn({ name: 'ticket_type_id' })
+  ticketType: TicketType;
+
+  @Column({ type: 'int' })
+  quantity: number;
+
+  @Column({ type: 'text', default: ReservationStatus.Pending })
+  status: ReservationStatus;
+
+  @Column({ type: 'timestamptz' })
+  expiresAt: Date;
+
+  @CreateDateColumn({ type: 'timestamptz' })
+  createdAt: Date;
+
+  @UpdateDateColumn({ type: 'timestamptz' })
+  updatedAt: Date;
+}
+```
+
+## 4. `src/reservation/dto/reservation.dto.ts`
+
+```ts
+import { Type } from 'class-transformer';
+import { IsInt, IsUUID, Max, Min } from 'class-validator';
+
+export const MAX_TICKETS_PER_RESERVATION = 10;
+
+export class CreateReservationDto {
+  @IsUUID()
+  ticketTypeId: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_TICKETS_PER_RESERVATION)
+  quantity: number;
+}
+```
+
+## 5. `src/reservation/dto/reservation-response.dto.ts`
+
+```ts
+import { Reservation } from '../reservation.entity.js';
+import { ReservationStatus } from '../reservation-status.js';
+
+export interface ReservationResponse {
+  id: string;
+  userId: string;
+  ticketTypeId: string;
+  quantity: number;
+  status: ReservationStatus;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export function toReservationResponse(
+  reservation: Reservation,
+): ReservationResponse {
+  return {
+    id: reservation.id,
+    userId: reservation.userId,
+    ticketTypeId: reservation.ticketTypeId,
+    quantity: reservation.quantity,
+    status: reservation.status,
+    expiresAt: reservation.expiresAt.toISOString(),
+    createdAt: reservation.createdAt.toISOString(),
+  };
+}
+```
+
+## 6. Environment
+
+`env.validation.ts`:
+
+```ts
+@Type(() => Number)
+@IsInt()
+@Min(1)
+@Max(1440)
+RESERVATION_TTL_MINUTES: number;
+```
+
+`app.config.ts`:
+
+```ts
+reservationTtlMinutes: Number(requiredEnv('RESERVATION_TTL_MINUTES')),
+```
+
+`.env` and `.env.example`:
+
+```
+RESERVATION_TTL_MINUTES=15
+```
+
+## 7. `src/reservation/reservation.service.ts`
+
+```ts
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import type { ConfigType } from '@nestjs/config';
+import { InjectRepository } from '@nestjs/typeorm';
+import { DataSource, Repository } from 'typeorm';
+import { appConfig } from '../config/app.config.js';
+import { EventStatus } from '../event/events-status.js';
+import { TicketType } from '../ticket-type/ticket-type.entity.js';
+import type { CreateReservationDto } from './dto/reservation.dto.js';
+import { Reservation } from './reservation.entity.js';
+import { ReservationStatus } from './reservation-status.js';
+
+const RESERVATION_NOT_FOUND = 'Reservation not found';
+const TICKET_TYPE_NOT_FOUND = 'Ticket type not found';
+
+@Injectable()
+export class ReservationService {
+  constructor(
+    @InjectRepository(Reservation)
+    private readonly reservationsRepo: Repository<Reservation>,
+    private readonly dataSource: DataSource,
+    @Inject(appConfig.KEY)
+    private readonly appConfiguration: ConfigType<typeof appConfig>,
+  ) {}
+
+  async createForCaller(
+    userId: string,
+    dto: CreateReservationDto,
+  ): Promise<Reservation> {
+    return this.dataSource.transaction(async (manager) => {
+      const ticketType = await manager.findOne(TicketType, {
+        where: {
+          id: dto.ticketTypeId,
+          event: { status: EventStatus.Published },
+        },
+      });
+
+      if (ticketType === null) {
+        throw new NotFoundException(TICKET_TYPE_NOT_FOUND);
+      }
+
+      // NAIVE ON PURPOSE — Phase 4 adds `AND quantity_available >= :quantity`
+      // and an affected-row check. Until then this can drive the column
+      // negative and trip ticket_types_available_within_total.
+      await manager.decrement(
+        TicketType,
+        { id: ticketType.id },
+        'quantityAvailable',
+        dto.quantity,
+      );
+
+      return manager.save(
+        manager.create(Reservation, {
+          userId,
+          ticketTypeId: ticketType.id,
+          quantity: dto.quantity,
+          status: ReservationStatus.Pending,
+          expiresAt: new Date(
+            Date.now() +
+              this.appConfiguration.reservationTtlMinutes * 60 * 1000,
+          ),
+        }),
+      );
+    });
+  }
+
+  async listForCaller(
+    userId: string,
+    limit: number,
+    offset: number,
+  ): Promise<[Reservation[], number]> {
+    return this.reservationsRepo.findAndCount({
+      where: { userId },
+      order: { createdAt: 'DESC', id: 'ASC' },
+      take: limit,
+      skip: offset,
+    });
+  }
+
+  async cancelForCaller(id: string, userId: string): Promise<Reservation> {
+    return this.dataSource.transaction(async (manager) => {
+      const reservation = await manager.findOne(Reservation, {
+        where: { id, userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (reservation === null) {
+        throw new NotFoundException(RESERVATION_NOT_FOUND);
+      }
+
+      if (reservation.status !== ReservationStatus.Pending) {
+        throw new ConflictException(
+          'Only a pending reservation can be cancelled',
+        );
+      }
+
+      await manager.increment(
+        TicketType,
+        { id: reservation.ticketTypeId },
+        'quantityAvailable',
+        reservation.quantity,
+      );
+
+      reservation.status = ReservationStatus.Cancelled;
+
+      return manager.save(reservation);
+    });
+  }
+}
+```
+
+## 8. `src/reservation/reservation.controller.ts`
+
+```ts
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
+import { CurrentUserId } from '../auth/current-user-id.decorator.js';
+import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
+import { PaginationQueryDto } from '../common/dto/pagination-query.dto.js';
+import { paginated, type Paginated } from '../common/types/paginated.js';
+import { CreateReservationDto } from './dto/reservation.dto.js';
+import {
+  type ReservationResponse,
+  toReservationResponse,
+} from './dto/reservation-response.dto.js';
+import { ReservationService } from './reservation.service.js';
+
+// Scoped by user id from the token: the direct ownership shape, not the
+// organizational one the rest of Phase 3 uses. No RolesGuard, any account may
+// buy.
+@Controller('reservations')
+@UseGuards(JwtAuthGuard)
+export class ReservationController {
+  constructor(private readonly reservationService: ReservationService) {}
+
+  @Post()
+  async create(
+    @CurrentUserId() userId: string,
+    @Body() dto: CreateReservationDto,
+  ): Promise<ReservationResponse> {
+    return toReservationResponse(
+      await this.reservationService.createForCaller(userId, dto),
+    );
+  }
+
+  @Get()
+  async list(
+    @CurrentUserId() userId: string,
+    @Query() query: PaginationQueryDto,
+  ): Promise<Paginated<ReservationResponse>> {
+    const [reservations, total] = await this.reservationService.listForCaller(
+      userId,
+      query.limit,
+      query.offset,
+    );
+
+    return paginated(
+      reservations.map(toReservationResponse),
+      total,
+      query,
+    );
+  }
+
+  @Post(':id/cancel')
+  async cancel(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUserId() userId: string,
+  ): Promise<ReservationResponse> {
+    return toReservationResponse(
+      await this.reservationService.cancelForCaller(id, userId),
+    );
+  }
+}
+```
+
+## 9. `src/reservation/reservation.module.ts`
+
+```ts
+import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { AuthModule } from '../auth/auth.module.js';
+import { appConfig } from '../config/app.config.js';
+import { TicketType } from '../ticket-type/ticket-type.entity.js';
+import { Reservation } from './reservation.entity.js';
+import { ReservationController } from './reservation.controller.js';
+import { ReservationService } from './reservation.service.js';
+
+@Module({
+  imports: [
+    TypeOrmModule.forFeature([Reservation, TicketType]),
+    ConfigModule.forFeature(appConfig),
+    AuthModule,
+  ],
+  controllers: [ReservationController],
+  providers: [ReservationService],
+  exports: [ReservationService],
+})
+export class ReservationModule {}
+```
+
+`AppModule` imports `ReservationModule`.
+
+## 10. Tests
+
+`backend/test/reservations.e2e-spec.ts`.
+
+**Creating**
+
+- unauthenticated `401`
+- a plain customer succeeds: reserving is not role-gated
+- `quantityAvailable` falls by exactly the quantity reserved
+- the reservation comes back `PENDING` with an `expiresAt` in the future
+- a tier on a **`DRAFT`** event returns `404`
+- an unknown ticket type id returns `404`, a malformed one `400`
+- `quantity: 0`, `quantity: 11` and a missing `ticketTypeId` all return `400`
+- a body carrying `userId` or `status` returns `400`
+
+**The naive decrement, recorded rather than hidden**
+
+- reserving the last ticket succeeds and leaves `quantity_available` at `0`
+- reserving again returns **`500`**, and `quantity_available` is still `0`
+  because the transaction rolled back. This test asserts the current broken
+  behaviour on purpose; Phase 4 changes it to `409` and changes this test
+
+**Listing**
+
+- returns only the caller's own reservations, newest first
+- another user's reservation is absent
+- paginated with the same DTO and the same limits as `GET /events`
+
+**Cancelling**
+
+- returns the inventory: `quantity_available` goes back up by the quantity
+- the reservation becomes `CANCELLED`
+- cancelling twice returns `409`
+- **another user's** reservation returns `404`, and the row is unchanged
+
+**The constraints, not the code**
+
+- a raw `INSERT` with `quantity = 0` is refused
+- a raw `UPDATE ... SET status = 'REFUNDED'` is refused
+- a raw `DELETE` of a ticket type that has reservations is refused
+
+---
+
+# Slice 6 — Confirm and payments
+
+**Drafted, awaiting review.** Nothing below is in the project yet.
+
+## What ships
+
+- Migration 9: `payments`.
+- `POST /reservations/:id/confirm`.
+- The credit deduction in the **guarded** form, which is what Phase 4 will give
+  the inventory decrement.
+
+## 1. Migration 9
+
+```js
+// @ts-check
+'use strict';
+
+/** @param {import('knex').Knex} knex */
+exports.up = async (knex) => {
+  await knex.schema.createTable('payments', (table) => {
+    table.uuid('id').primary().defaultTo(knex.raw('gen_random_uuid()'));
+
+    table
+      .uuid('reservation_id')
+      .notNullable()
+      .unique({ indexName: 'payments_reservation_id_unique' })
+      .references('id')
+      .inTable('reservations')
+      .onDelete('RESTRICT');
+
+    table
+      .uuid('user_id')
+      .notNullable()
+      .references('id')
+      .inTable('users')
+      .onDelete('RESTRICT');
+
+    table.integer('amount_credits').notNullable();
+
+    table
+      .timestamp('created_at', { useTz: true })
+      .notNullable()
+      .defaultTo(knex.fn.now());
+    table
+      .timestamp('updated_at', { useTz: true })
+      .notNullable()
+      .defaultTo(knex.fn.now());
+
+    table.index(['user_id'], 'payments_user_id_index');
+  });
+
+  await knex.raw(`
+    ALTER TABLE payments
+      ADD CONSTRAINT payments_amount_positive
+      CHECK (amount_credits > 0)
+  `);
+};
+
+/** @param {import('knex').Knex} knex */
+exports.down = async (knex) => {
+  await knex.raw(
+    'ALTER TABLE payments DROP CONSTRAINT payments_amount_positive',
+  );
+
+  await knex.schema.dropTable('payments');
+};
+```
+
+## 2. `src/payment/payment.entity.ts`
+
+```ts
+import {
+  Column,
+  CreateDateColumn,
+  Entity,
+  JoinColumn,
+  ManyToOne,
+  PrimaryGeneratedColumn,
+  UpdateDateColumn,
+} from 'typeorm';
+import { Reservation } from '../reservation/reservation.entity.js';
+import { User } from '../users/user.entity.js';
+
+@Entity('payments')
+export class Payment {
+  @PrimaryGeneratedColumn('uuid')
+  id: string;
+
+  @Column({ type: 'uuid', name: 'reservation_id' })
+  reservationId: string;
+
+  @ManyToOne(() => Reservation, { onDelete: 'RESTRICT', nullable: false })
+  @JoinColumn({ name: 'reservation_id' })
+  reservation: Reservation;
+
+  @Column({ type: 'uuid', name: 'user_id' })
+  userId: string;
+
+  @ManyToOne(() => User, { onDelete: 'RESTRICT', nullable: false })
+  @JoinColumn({ name: 'user_id' })
+  user: User;
+
+  @Column({ type: 'int' })
+  amountCredits: number;
+
+  @CreateDateColumn({ type: 'timestamptz' })
+  createdAt: Date;
+
+  @UpdateDateColumn({ type: 'timestamptz' })
+  updatedAt: Date;
+}
+```
+
+## 3. `src/payment/dto/payment-response.dto.ts`
+
+```ts
+import { Payment } from '../payment.entity.js';
+
+export interface PaymentResponse {
+  id: string;
+  reservationId: string;
+  userId: string;
+  amountCredits: number;
+  createdAt: string;
+}
+
+export function toPaymentResponse(payment: Payment): PaymentResponse {
+  return {
+    id: payment.id,
+    reservationId: payment.reservationId,
+    userId: payment.userId,
+    amountCredits: payment.amountCredits,
+    createdAt: payment.createdAt.toISOString(),
+  };
+}
+```
+
+## 4. `src/reservation/dto/confirmation-response.dto.ts`
+
+```ts
+import {
+  type PaymentResponse,
+  toPaymentResponse,
+} from '../../payment/dto/payment-response.dto.js';
+import { Payment } from '../../payment/payment.entity.js';
+import { Reservation } from '../reservation.entity.js';
+import {
+  type ReservationResponse,
+  toReservationResponse,
+} from './reservation-response.dto.js';
+
+export interface ConfirmationResponse {
+  reservation: ReservationResponse;
+  payment: PaymentResponse;
+}
+
+export function toConfirmationResponse(
+  reservation: Reservation,
+  payment: Payment,
+): ConfirmationResponse {
+  return {
+    reservation: toReservationResponse(reservation),
+    payment: toPaymentResponse(payment),
+  };
+}
+```
+
+## 5. `confirmForCaller` in `reservation.service.ts`
+
+```ts
+async confirmForCaller(
+  id: string,
+  userId: string,
+): Promise<{ reservation: Reservation; payment: Payment }> {
+  return this.dataSource.transaction(async (manager) => {
+    const reservation = await manager.findOne(Reservation, {
+      where: { id, userId },
+      lock: { mode: 'pessimistic_write' },
+    });
+
+    if (reservation === null) {
+      throw new NotFoundException(RESERVATION_NOT_FOUND);
+    }
+
+    if (reservation.status !== ReservationStatus.Pending) {
+      throw new ConflictException(
+        'Only a pending reservation can be confirmed',
+      );
+    }
+
+    if (reservation.expiresAt.getTime() <= Date.now()) {
+      throw new ConflictException('Reservation has expired');
+    }
+
+    const ticketType = await manager.findOneByOrFail(TicketType, {
+      id: reservation.ticketTypeId,
+    });
+
+    const amountCredits = ticketType.priceCredits * reservation.quantity;
+
+    // Guarded and atomic: the form Phase 4 will give the inventory decrement.
+    const { affected } = await manager
+      .createQueryBuilder()
+      .update(User)
+      .set({ credits: () => 'credits - :amount' })
+      .where('id = :userId')
+      .andWhere('credits >= :amount')
+      .setParameters({ userId, amount: amountCredits })
+      .execute();
+
+    if (affected === 0) {
+      throw new ConflictException('Not enough credits');
+    }
+
+    const payment = await manager.save(
+      manager.create(Payment, {
+        reservationId: reservation.id,
+        userId,
+        amountCredits,
+      }),
+    );
+
+    reservation.status = ReservationStatus.Confirmed;
+
+    return { reservation: await manager.save(reservation), payment };
+  });
+}
+```
+
+## 6. The controller method
+
+```ts
+@Post(':id/confirm')
+async confirm(
+  @Param('id', ParseUUIDPipe) id: string,
+  @CurrentUserId() userId: string,
+): Promise<ConfirmationResponse> {
+  const { reservation, payment } =
+    await this.reservationService.confirmForCaller(id, userId);
+
+  return toConfirmationResponse(reservation, payment);
+}
+```
+
+## 7. Module
+
+`ReservationModule` gains `Payment` and `User`:
+
+```ts
+imports: [
+  TypeOrmModule.forFeature([Reservation, TicketType, Payment, User]),
+  ConfigModule.forFeature(appConfig),
+  AuthModule,
+],
+```
+
+No `PaymentModule`: nothing outside a confirmation writes the ledger, and a
+module with one entity and no routes would be a folder pretending to be a
+boundary. It gets one when something reads payments.
+
+## 8. Lock ordering
+
+| Path | Locks, in order |
+| --- | --- |
+| create | `ticket_types` |
+| cancel | `reservations` → `ticket_types` |
+| confirm | `reservations` → `users` |
+
+No two paths take the same pair in opposite order, so there is no deadlock
+cycle today. Phase 4 adds contention to `ticket_types` and this table is where
+the check starts.
+
+## 9. Tests
+
+`backend/test/confirmation.e2e-spec.ts`.
+
+**Confirming**
+
+- a pending reservation becomes `CONFIRMED` and a payment row appears
+- the balance falls by `priceCredits × quantity`, verified against the row
+- `quantityAvailable` does **not** move: the inventory went at creation
+- the payment's `amountCredits` matches what left the balance
+
+**Refusing**
+
+- a balance below the cost returns `409`, **and nothing moved**: no payment row,
+  the reservation is still `PENDING`, the balance unchanged
+- confirming twice returns `409`
+- confirming a `CANCELLED` reservation returns `409`
+- an **expired** reservation returns `409` (`expires_at` set into the past with
+  a direct `UPDATE`)
+- **another user's** reservation returns `404`
+- unauthenticated `401`
+
+**The constraints, not the code**
+
+- a raw second `INSERT` into `payments` for the same `reservation_id` is refused
+  by `payments_reservation_id_unique`
+- a raw `UPDATE users SET credits = credits - <too much>` is refused by
+  `users_credits_non_negative`
+- a raw `DELETE` of a reservation that has a payment is refused
+
+## 10. Verification for both slices
+
+1. `typecheck`, `typecheck:db`, `lint`, `build` clean.
+2. `\d reservations` and `\d payments`: both indexes, all foreign keys
+   `RESTRICT`, every `CHECK`, and `payments_reservation_id_unique`.
+3. `db:down` twice then `db:up`.
+4. Full unit and e2e suites green.
+5. The overselling test is **expected to assert a `500`**. That is the Phase 3
+   record; Phase 4 flips it.
+
+---
+
+## Logjika e biznesit, për të dy slice-t
+
+**Slice 5 — rezervimi.** Një klient sheh koncertin dhe thotë "dua 2 bileta VIP".
+Në atë çast biletat **hiqen nga stoku menjëherë**, para se të paguajë asgjë. Kjo
+është zgjedhja qendrore e gjithë projektit: po të prisnim pagesën, dy veta do të
+mbërrinin te arka për të njëjtën biletë të fundit dhe njëri do të zhgënjehej pasi
+kishte futur kartën. Ndaj rezervimi `PENDING` **mban** stokun.
+
+Por një mbajtje pa afat do të thotë që dikush bllokon njëmijë bileta dhe nuk
+paguan kurrë. Prandaj çdo rezervim lind me një `expires_at` — pesëmbëdhjetë
+minuta — dhe koha shkruhet në rresht, jo llogaritet gjatë leximit, që Phase 6 të
+mund t'i gjejë me një query të indeksuar.
+
+Nëse klienti heq dorë, **anulimi ia kthen biletat stokut**. `CANCELLED`,
+`CONFIRMED` dhe `EXPIRED` janë gjendje përfundimtare: asnjë kalim nuk del prej
+tyre. Kjo rregull e vetme është ajo që e bën punën e skadimit të Phase 6 të sigurt
+të ekzekutohet dy herë — ajo kontrollon gjendjen para se të veprojë, dhe një
+rezervim tashmë i konfirmuar thjesht anashkalohet.
+
+**Zbritja këtu është shkruar keq me qëllim.** Nuk ka asnjë kontroll nëse ka
+bileta të mjaftueshme — thjesht zbret. Kur biletat mbarojnë, kolona përpiqet të
+shkojë negative, `CHECK (quantity_available >= 0)` e ndalon, dhe klienti merr një
+`500` të shëmtuar. Të dhënat mbeten të sakta; vetëm mesazhi është i keq. Phase 4
+e ndreq me një rresht dhe atëherë matet ndryshimi mes "para" dhe "pas", në vend
+që të lexohet teoria. Testi i mbivendosjes e pohon `500`-shin **qëllimisht** —
+Phase 4 e kthen në `409` dhe ndryshon edhe atë test.
+
+**Slice 6 — konfirmimi.** Klienti paguan. Tre gjëra ndodhin bashkë ose nuk
+ndodhin fare: kreditet zbriten, shkruhet një rresht në regjistrin `payments`, dhe
+rezervimi bëhet `CONFIRMED`. Stoku nuk preket, sepse biletat ikën që kur u
+rezervuan.
+
+Këtu zbritja **është** e shkruar siç duhet:
+
+```sql
+UPDATE users SET credits = credits - :cost WHERE id = :id AND credits >= :cost
+```
+
+Kushti `AND credits >= :cost` është pikërisht rreshti që mungon te slice 5. Nëse
+nuk ka lekë mjaftueshëm, asnjë rresht nuk preket, `affected` është `0`, dhe
+kthehet `409`. Ky është kontrasti që përgatit Phase 4: e sakta dhe e gabuara janë
+e njëjta deklaratë, me një kusht ndryshim.
+
+`UNIQUE (reservation_id)` te `payments` e bën të pamundur ngarkimin dy herë të të
+njëjtit rezervim — jo si diçka që kodi duhet ta mbajë mend, por si diçka që baza
+e të dhënave e refuzon. Phase 6 dhe Phase 7 do të mbështeten pikërisht mbi këtë
+për idempotencë.
+
+Dhe `RESTRICT` kudo: nuk fshin dot një përdorues që ka rezervime, as një tier që
+ka bileta të shitura, as një rezervim që ka pagesë. Një rezervim është shënimi i
+diçkaje që **ndodhi**; fshirja e tij do të shkatërronte histori, dhe `CASCADE` do
+ta bënte në heshtje.

@@ -88,6 +88,13 @@ export class EnvironmentVariables {
   @Min(0)
   @Max(1_000_000)
   STARTING_CREDITS: number;
+
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1440)
+  RESERVATION_TTL_MINUTES: number;
 }
 
 /**

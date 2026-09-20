@@ -12,4 +12,5 @@ export const appConfig = registerAs('app', () => ({
   port: Number(requiredEnv('PORT')),
   isProduction: requiredEnv('NODE_ENV') === NodeEnv.Production,
   startingCredits: Number(requiredEnv('STARTING_CREDITS')),
+  reservationTtlMinutes: Number(requiredEnv('RESERVATION_TTL_MINUTES')),
 }));
