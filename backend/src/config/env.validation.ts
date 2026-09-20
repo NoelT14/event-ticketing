@@ -89,7 +89,6 @@ export class EnvironmentVariables {
   @Max(1_000_000)
   STARTING_CREDITS: number;
 
-
   @Type(() => Number)
   @IsInt()
   @Min(1)

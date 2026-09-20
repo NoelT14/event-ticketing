@@ -1,14 +1,30 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
-import { ReservationService } from './reservation.service.js';
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { CurrentUserId } from '../auth/current-user-id.decorator.js';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { PaginationQueryDto } from '../common/dto/pagination-query.dto.js';
-import { Paginated, paginated } from '../common/types/paginated.js';
-import { ReservationResponse, toReservationResponse } from './dto/reservation-response.dto.js';
+import { paginated, type Paginated } from '../common/types/paginated.js';
+import {
+  type ConfirmationResponse,
+  toConfirmationResponse,
+} from '../payment/dto/confirmation-response.dto.js';
 import { CreateReservationDto } from './dto/reservation.dto.js';
-import { ConfirmationResponse, toConfirmationResponse } from '../payment/dto/confirmation-response.dto.js';
+import {
+  type ReservationResponse,
+  toReservationResponse,
+} from './dto/reservation-response.dto.js';
+import { ReservationService } from './reservation.service.js';
 
-@Controller('reservation')
+
+@Controller('reservations')
 @UseGuards(JwtAuthGuard)
 export class ReservationController {
   constructor(private readonly reservationService: ReservationService) { }
@@ -34,11 +50,7 @@ export class ReservationController {
       query.offset,
     );
 
-    return paginated(
-      reservations.map(toReservationResponse),
-      total,
-      query,
-    );
+    return paginated(reservations.map(toReservationResponse), total, query);
   }
 
   @Post(':id/cancel')
@@ -61,5 +73,4 @@ export class ReservationController {
 
     return toConfirmationResponse(reservation, payment);
   }
-
 }

@@ -17,8 +17,8 @@ records what was decided, on 2026-09-06, and why.
 | 2 | Ticket types | `ticket_types`, inventory columns and constraints | done |
 | 3 | Public browsing | Anonymous read paths with pagination | done |
 | 4 | Credits | `users.credits`, starting balance, `ADMIN` grant | **drafted, awaiting review** |
-| 5 | Reservations | Create and cancel. **Deliberately naive**, see section 11 | **drafted, awaiting review** |
-| 6 | Confirm and payments | Credit deduction, `payments` ledger | **drafted, awaiting review** |
+| 5 | Reservations | Create and cancel. **Deliberately naive**, see section 11 | done |
+| 6 | Confirm and payments | Credit deduction, `payments` ledger | done |
 
 ---
 
@@ -2051,7 +2051,7 @@ because an admin is allowed to know whether an account exists.
 
 # Slice 5 — Reservations
 
-**Drafted, awaiting review.** Nothing below is in the project yet.
+**Done and verified, 2026-09-20.**
 
 ## What ships
 
@@ -2529,7 +2529,7 @@ export class ReservationModule {}
 
 # Slice 6 — Confirm and payments
 
-**Drafted, awaiting review.** Nothing below is in the project yet.
+**Done and verified, 2026-09-20.**
 
 ## What ships
 
@@ -2831,13 +2831,30 @@ the check starts.
 
 ## 10. Verification for both slices
 
+**Done, 2026-09-20.**
+
 1. `typecheck`, `typecheck:db`, `lint`, `build` clean.
-2. `\d reservations` and `\d payments`: both indexes, all foreign keys
-   `RESTRICT`, every `CHECK`, and `payments_reservation_id_unique`.
-3. `db:down` twice then `db:up`.
-4. Full unit and e2e suites green.
-5. The overselling test is **expected to assert a `500`**. That is the Phase 3
-   record; Phase 4 flips it.
+2. `\d reservations`: `reservations_status_expires_at_index`,
+   `reservations_user_id_index`, both foreign keys `RESTRICT`, and both
+   `CHECK`s. `\d payments`: `payments_reservation_id_unique`,
+   `payments_user_id_index`, both foreign keys `RESTRICT`, and
+   `payments_amount_positive`.
+3. `db:down` rolled batch 8 back (2 migrations), `db:up` reapplied it.
+4. **39 unit tests** and **184 end-to-end tests** green, 37 of them new across
+   `reservations.e2e-spec.ts` and `confirmation.e2e-spec.ts`.
+5. The overselling test asserts a **`500`** on purpose, and the log shows the
+   constraint firing:
+
+   ```
+   ERROR [AllExceptionsFilter] POST /api/v1/reservations 500
+   QueryFailedError: new row for relation "ticket_types" violates check
+   constraint "ticket_types_available_within_total"
+   ```
+
+   The data stayed truthful: `quantity_available` was still `0` and only one
+   reservation row existed, because the transaction rolled the partial work
+   back. That is the Phase 3 record; Phase 4 turns it into a `409` and changes
+   that test with it.
 
 ---
 

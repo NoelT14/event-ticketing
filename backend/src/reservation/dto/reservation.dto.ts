@@ -1,17 +1,15 @@
-import { Type } from "class-transformer";
-import { IsUUID, IsInt, Min, Max } from "class-validator";
+import { Type } from 'class-transformer';
+import { IsInt, IsUUID, Max, Min } from 'class-validator';
 
 export const MAX_TICKETS_PER_RESERVATION = 10;
 
-
-
 export class CreateReservationDto {
-    @IsUUID()
-    ticketTypeId: string;
+  @IsUUID()
+  ticketTypeId: string;
 
-    @Type(() => Number)
-    @IsInt()
-    @Min(1)
-    @Max(MAX_TICKETS_PER_RESERVATION)
-    quantity: number;
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_TICKETS_PER_RESERVATION)
+  quantity: number;
 }

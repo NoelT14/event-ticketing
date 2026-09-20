@@ -14,6 +14,7 @@ import { OrganizationModule } from './organization/organization.module.js';
 import { EventModule } from './event/event.module.js';
 import { TicketTypeModule } from './ticket-type/ticket-type.module.js';
 import { CreditsModule } from './credits/credits.module.js';
+import { ReservationModule } from './reservation/reservation.module.js';
 
 @Module({
   imports: [
@@ -39,6 +40,7 @@ import { CreditsModule } from './credits/credits.module.js';
     EventModule,
     TicketTypeModule,
     CreditsModule,
+    ReservationModule,
   ],
   providers: [
     {
