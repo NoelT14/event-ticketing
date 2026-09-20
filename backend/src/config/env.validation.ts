@@ -82,6 +82,12 @@ export class EnvironmentVariables {
   @Min(1)
   @Max(90)
   REFRESH_TOKEN_TTL_DAYS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(1_000_000)
+  STARTING_CREDITS: number;
 }
 
 /**

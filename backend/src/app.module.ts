@@ -13,6 +13,7 @@ import { authConfig } from './config/auth.config.js';
 import { OrganizationModule } from './organization/organization.module.js';
 import { EventModule } from './event/event.module.js';
 import { TicketTypeModule } from './ticket-type/ticket-type.module.js';
+import { CreditsModule } from './credits/credits.module.js';
 
 @Module({
   imports: [
@@ -37,6 +38,7 @@ import { TicketTypeModule } from './ticket-type/ticket-type.module.js';
     OrganizationModule,
     EventModule,
     TicketTypeModule,
+    CreditsModule,
   ],
   providers: [
     {

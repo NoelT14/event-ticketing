@@ -19,6 +19,7 @@ function buildUser(overrides: Partial<User> = {}): User {
     role: Role.User,
     organizationId: null,
     organization: null,
+    credits: 0,
     createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,

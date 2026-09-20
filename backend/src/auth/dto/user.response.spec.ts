@@ -10,6 +10,7 @@ describe('toUserResponse', () => {
     createdAt: new Date(),
     updatedAt: new Date(),
     organization: null,
+    credits: 100,
   };
 
   it('exposes only id, email, role and organizationId', () => {
@@ -26,6 +27,7 @@ describe('toUserResponse', () => {
       email: 'someone@example.com',
       role: Role.Admin,
       organizationId: null,
+      credits: 100,
     });
   });
 
@@ -41,6 +43,7 @@ describe('toUserResponse', () => {
       email: 'someone@example.com',
       role: Role.Organizer,
       organizationId: 'org-1',
+      credits: 100,
     });
   });
 });

@@ -6,6 +6,7 @@ export interface UserResponse {
   email: string;
   role: Role;
   organizationId: string | null;
+  credits: number;
 }
 
 export function toUserResponse(user: User): UserResponse {
@@ -14,5 +15,6 @@ export function toUserResponse(user: User): UserResponse {
     email: user.email,
     role: user.role,
     organizationId: user.organizationId,
+    credits: user.credits,
   };
 }

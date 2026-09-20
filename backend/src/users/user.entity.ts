@@ -41,4 +41,7 @@ export class User {
   @ManyToOne(() => Organization, { onDelete: 'RESTRICT', nullable: true })
   @JoinColumn({ name: 'organization_id' })
   organization: Organization | null;
+
+  @Column({ type: 'int', default: 0 })
+  credits: number;
 }
