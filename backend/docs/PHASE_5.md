@@ -15,13 +15,13 @@ React-in** (ajo është Faza 10), dhe mos shto punë në sfond pa arsye biznesi 
 
 | # | Slice | Çfarë sjell | Gjendja |
 | --- | --- | --- | --- |
-| 0 | Leksioni | Redis, cache-aside, TTL, invalidim, stampede, penetration, BullMQ | draft |
-| 1 | Redis në Docker | `compose.yaml`, konfigurimi, lidhja, health check | draft |
-| 2 | Rate limiting | Borxhi i regjistruar dy herë nga Faza 3 | draft |
-| 3 | Cache-aside | `GET /events` dhe `GET /events/:id`, me TTL | draft |
-| 4 | Invalidimi | Publikimi dhe redaktimi pastrojnë cache-in | draft |
-| 5 | Stampede dhe penetration | Single-flight, negative caching | draft |
-| 6 | BullMQ | Radha, worker-i, fikja e qetë, besueshmëria | draft |
+| 0 | Leksioni | Redis, cache-aside, TTL, invalidim, stampede, penetration, BullMQ | done |
+| 1 | Redis në Docker | `compose.yaml`, konfigurimi, lidhja, health check | done |
+| 2 | Rate limiting | Borxhi i regjistruar dy herë nga Faza 3 | done |
+| 3 | Cache-aside | `GET /events` dhe `GET /events/:id`, me TTL | done |
+| 4 | Invalidimi | Publikimi dhe redaktimi pastrojnë cache-in | done |
+| 5 | Stampede dhe penetration | Single-flight, negative caching | done |
+| 6 | BullMQ | Radha, worker-i, fikja e qetë, besueshmëria | done |
 
 ---
 
@@ -1341,3 +1341,98 @@ vend që i besuar.
 | Q5 | TTL: 30 s listë / 10 s detaj? | Po, me rezervimin se detaji përmban inventar |
 | Q6 | A invalidojnë rezervimet cache-in e detajit? | **Jo** — TTL e trajton; invalidimi do t'i hiqte cache-in pikërisht në pik |
 | Q7 | Kufij veçmas për rrugët e autentikimit? | **Po**, 10/min, shumë nën kufirin publik |
+
+---
+
+# Regjistrimi i zbatimit
+
+**Bërë dhe verifikuar, 2026-10-04.** `typecheck`, `typecheck:db`, `lint`,
+`build` të pastra. **48 teste njësi** dhe **225 teste end-to-end** jeshile —
+nga 202 para kësaj faze.
+
+## Vendimet, siç u morën
+
+| # | Pyetja | Vendimi |
+| --- | --- | --- |
+| Q1 | Një Redis apo dy | **Një**, `noeviction`, AOF, TTL i detyrueshëm |
+| Q2 | Fail open apo closed | **Fail open**, i loguar si `error` |
+| Q3 | Punë në Fazën 5 | **Pastrimi i `refresh_tokens`** |
+| Q4 | Terminus | **Jo**, shtyhet në Fazën 10 |
+| Q5 | TTL-të | 30 s listë, 10 s detaj, 10 s negativ |
+| Q6 | Rezervimet invalidojnë? | **Jo** — TTL-ja e trajton |
+| Q7 | Kufij veçmas për auth | **Po**, 10/min kundrejt 120/min |
+
+## Katër gjetje gjatë zbatimit
+
+Të katra janë i njëjti mësim: **verifiko kundrejt paketës së instaluar.**
+
+**1. `ThrottlerStorage.increment` ka pesë argumente**, jo dy:
+`(key, ttl, limit, blockDuration, throttlerName)`. Dhe `ttl` vjen në
+**milisekonda**, ndërsa `timeToExpire` kthehet në **sekonda**. Verifikuar te
+`node_modules/@nestjs/throttler/dist/throttler.service.js`, jo nga kujtesa.
+
+**2. `ThrottlerStorageRecord` nuk ri-eksportohet** nga rrënja e paketës. Një
+import i thellë te `dist/` është pikërisht si lindi bug-u i rxjs-it në Fazën 5
+të mëparshme, ndaj tipi nxirret nga vetë ndërfaqja:
+
+```ts
+type ThrottlerRecord = Awaited<ReturnType<ThrottlerStorage['increment']>>;
+```
+
+**3. `import Redis from 'ioredis'` nuk kompilon** nën `nodenext`: eksporti i
+parazgjedhur zgjidhet si namespace, jo si klasë. Duhet `import { Redis }`.
+
+**4. BullMQ 6 e hoqi `repeat` nga `JobsOptions`.** Punët e përsëritura tani
+kalojnë nëpër `queue.upsertJobScheduler(id, repeatOpts, template)`. Upsert-i
+nën një id fiks është ajo që e ndal rinisjen e aplikacionit nga grumbullimi i
+planifikimeve.
+
+## Dy gjëra që ndryshuan nga plani
+
+**Cache-i rri te controller-i, jo te service-i.** Një entitet i kaluar nëpër
+JSON kthehet me `startsAt` si varg, dhe mapper-i pastaj thërret `.toISOString()`
+mbi një varg. Përgjigjja e mapuar është tashmë JSON-safe. Rregulli i vërtetë i
+seksionit 7 mbahet: cache-i shkruhet me dorë, për rrugë, dhe **jo** si
+interceptor mbi çdo `GET`.
+
+**Invalidimi i tier-it doli jashtë transaksionit.** E kisha shkruar brenda, që
+është gabim: një lexim midis fshirjes dhe commit-it e rimbush çelësin me
+rreshtin e vjetër, dhe pastaj i riu bën commit mbi një cache të vjetruar.
+Commit, pastaj fshi.
+
+## Verifikuar në një aplikacion që punon
+
+```
+GET /api/v1/health
+{"status":"ok","database":"up","cache":"up","uptimeSeconds":5}
+
+X-RateLimit-Limit: 120 · X-RateLimit-Remaining: 118 · X-RateLimit-Reset: 53
+
+redis-cli config get maxmemory-policy  →  noeviction
+redis-cli ttl cache:events:list        →  23
+redis-cli --scan 'bull:maintenance:*'  →  repeat:purge-expired-tokens
+```
+
+## Teste që vlen t'i dish
+
+- `does not reach the database on a hit` — ndryshon rreshtin prapa shpine dhe
+  pret përgjigjen **e vjetër**. E vetmja mënyrë e ndershme ta provosh.
+- `gives every key a TTL` — `redis.ttl(key) > 0`. Një çelës pa TTL është bug
+  që nuk shfaqet kurrë vetë.
+- `does not cache a deep page` — hapësira e çelësave duhet të mbetet e
+  kufizuar, ndryshe `noeviction` bëhet bombë me sahat.
+- `editing a tier invalidates the parent event, not the tier` — kurthi i
+  seksionit 1 të slice-it 4.
+- `ignores a forged X-Forwarded-For` — `trust proxy` i fikur, dhe testi që e
+  mban të fikur derisa Faza 11 ta meritojë.
+- `allows requests when Redis is unreachable` dhe `still serves both public
+  routes` — dy testet që e regjistrojnë fail-open-in si vendim.
+
+## Çfarë mbetet
+
+- **`RATE_LIMIT_WINDOW_SECONDS` është dritare fikse.** Kufizimi i njohur
+  (dyfishi i kufirit përreth kufirit të dritares) është pranuar te slice 2.
+- **Matja e ngarkesës nuk u bë.** Cache-i u justifikua me volum, jo me latencë,
+  dhe ai pohim meriton një numër — sa lidhje pool-i kursehen në pik.
+- **`npm audit` raporton 5 dobësi** nga varësitë e reja tranzitive. Track-u i
+  sigurisë e ka `npm audit` te faza "Later"; shënohet këtu që të mos harrohet.
