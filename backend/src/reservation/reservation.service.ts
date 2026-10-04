@@ -45,15 +45,20 @@ export class ReservationService {
         throw new NotFoundException(TICKET_TYPE_NOT_FOUND);
       }
 
-      // NAIVE ON PURPOSE — Phase 4 adds `AND quantity_available >= :quantity`
-      // and an affected-row check. Until then this drives the column negative
-      // and trips ticket_types_available_within_total as a 500.
-      await manager.decrement(
-        TicketType,
-        { id: ticketType.id },
-        'quantityAvailable',
-        dto.quantity,
-      );
+      // The guard lives in the WHERE, so Postgres decides under the row lock.
+      // affected === 0 is the sold-out answer, not an error.
+      const { affected } = await manager
+        .createQueryBuilder()
+        .update(TicketType)
+        .set({ quantityAvailable: () => 'quantity_available - :quantity' })
+        .where('id = :id')
+        .andWhere('quantity_available >= :quantity')
+        .setParameters({ id: ticketType.id, quantity: dto.quantity })
+        .execute();
+
+      if (affected === 0) {
+        throw new ConflictException('Not enough tickets left');
+      }
 
       return manager.save(
         manager.create(Reservation, {

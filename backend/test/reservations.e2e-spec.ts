@@ -241,19 +241,19 @@ describe('Reservations (e2e)', () => {
     });
   });
 
-  // Recorded, not hidden. Phase 4 changes both the code and this block.
-  describe('the deliberately naive decrement', () => {
-    it('sells the last ticket and lands on exactly zero', async () => {
-      const scarce = await addTier(
-        (
-          await dataSource.query(
-            "SELECT id FROM events WHERE status = 'PUBLISHED'",
-          )
-        )[0].id,
-        'Last One',
-        10,
-        1,
+  // Phase 4 moved the availability decision into the UPDATE's WHERE. Running
+  // out of tickets is now an answer, not a constraint violation.
+  describe('the conditional decrement', () => {
+    async function publishedEventId(): Promise<string> {
+      const rows: { id: string }[] = await dataSource.query(
+        "SELECT id FROM events WHERE status = 'PUBLISHED'",
       );
+
+      return rows[0].id;
+    }
+
+    it('sells the last ticket and lands on exactly zero', async () => {
+      const scarce = await addTier(await publishedEventId(), 'Last One', 10, 1);
 
       await reserve(buyer.token, {
         ticketTypeId: scarce,
@@ -263,16 +263,8 @@ describe('Reservations (e2e)', () => {
       await expect(availableOf(scarce)).resolves.toBe(0);
     });
 
-    // PHASE 3 BEHAVIOUR: no availability guard, so the CHECK constraint is what
-    // stops the oversell, and it surfaces as a 500. Phase 4 makes this a 409.
-    it('oversells into a 500 rather than a 409, and rolls the write back', async () => {
-      const eventId = (
-        await dataSource.query(
-          "SELECT id FROM events WHERE status = 'PUBLISHED'",
-        )
-      )[0].id;
-
-      const scarce = await addTier(eventId, 'Last One', 10, 1);
+    it('refuses the sold-out buyer with 409, not 500', async () => {
+      const scarce = await addTier(await publishedEventId(), 'Last One', 10, 1);
 
       await reserve(buyer.token, {
         ticketTypeId: scarce,
@@ -282,12 +274,41 @@ describe('Reservations (e2e)', () => {
       await reserve(otherBuyer.token, {
         ticketTypeId: scarce,
         quantity: 1,
-      }).expect(500);
+      }).expect(409);
 
-      // The data stays truthful: the constraint held and the transaction undid
-      // the partial work.
       await expect(availableOf(scarce)).resolves.toBe(0);
       await expect(countReservations()).resolves.toBe('1');
+    });
+
+    // The CHECK is now a backstop that application traffic never reaches.
+    it('never reaches the constraint', async () => {
+      const scarce = await addTier(await publishedEventId(), 'Last One', 10, 1);
+
+      await reserve(buyer.token, { ticketTypeId: scarce, quantity: 1 }).expect(
+        201,
+      );
+
+      const response = await reserve(otherBuyer.token, {
+        ticketTypeId: scarce,
+        quantity: 1,
+      }).expect(409);
+
+      expect(JSON.stringify(response.body)).not.toContain(
+        'ticket_types_available_within_total',
+      );
+    });
+
+    // Partial fills are refused whole: 3 left, a request for 5 takes nothing.
+    it('refuses a request larger than what remains, atomically', async () => {
+      const tier = await addTier(await publishedEventId(), 'Three Left', 10, 3);
+
+      await reserve(buyer.token, {
+        ticketTypeId: tier,
+        quantity: 5,
+      }).expect(409);
+
+      await expect(availableOf(tier)).resolves.toBe(3);
+      await expect(countReservations()).resolves.toBe('0');
     });
   });
 

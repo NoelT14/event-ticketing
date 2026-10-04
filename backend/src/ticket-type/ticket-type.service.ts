@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { FindOptionsWhere, Repository } from 'typeorm';
+import { DataSource, FindOptionsWhere, Repository } from 'typeorm';
 import type { AuthenticatedUser } from '../auth/authenticated-request.js';
 import { EventService } from '../event/event.service.js';
 import { Role } from '../users/role.js';
@@ -25,7 +25,8 @@ export class TicketTypeService {
     @InjectRepository(TicketType)
     private readonly ticketTypesRepo: Repository<TicketType>,
     private readonly eventService: EventService,
-  ) {}
+    private readonly dataSource: DataSource,
+  ) { }
 
   async createForEvent(
     eventId: string,
@@ -62,36 +63,51 @@ export class TicketTypeService {
     caller: AuthenticatedUser,
     dto: UpdateTicketTypeDto,
   ): Promise<TicketType> {
-    const ticketType = await this.ticketTypesRepo.findOne({
-      where: this.scopeFor(id, caller),
-    });
-    if (ticketType === null) {
-      throw new NotFoundException(TICKET_TYPE_NOT_FOUND);
-    }
+    return this.dataSource.transaction(async (manager) => {
 
-    const sold = ticketType.quantityTotal - ticketType.quantityAvailable;
-    const nextTotal = dto.quantityTotal ?? ticketType.quantityTotal;
+      const scoped = await manager.findOne(TicketType, {
+        where: this.scopeFor(id, caller),
+      });
 
-    if (nextTotal < sold) {
-      throw new BadRequestException(
-        `Cannot reduce capacity below ${String(sold)} already reserved`,
-      );
-    }
-
-    ticketType.name = dto.name ?? ticketType.name;
-    ticketType.priceCredits = dto.priceCredits ?? ticketType.priceCredits;
-    ticketType.quantityTotal = nextTotal;
-    ticketType.quantityAvailable = nextTotal - sold;
-
-    try {
-      return await this.ticketTypesRepo.save(ticketType);
-    } catch (error) {
-      if (isUniqueViolation(error, NAME_UNIQUE_INDEX)) {
-        throw new ConflictException('Ticket type name already taken');
+      if (scoped === null) {
+        throw new NotFoundException(TICKET_TYPE_NOT_FOUND);
       }
 
-      throw error;
-    }
+      // Then take the row. A buyer can reserve between the two reads, so the
+      // arithmetic must run on the locked values, never on the scoped ones.
+      const ticketType = await manager.findOne(TicketType, {
+        where: { id: scoped.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (ticketType === null) {
+        throw new NotFoundException(TICKET_TYPE_NOT_FOUND);
+      }
+
+      const sold = ticketType.quantityTotal - ticketType.quantityAvailable;
+      const nextTotal = dto.quantityTotal ?? ticketType.quantityTotal;
+
+      if (nextTotal < sold) {
+        throw new BadRequestException(
+          `Cannot reduce capacity below ${String(sold)} already reserved`,
+        );
+      }
+
+      ticketType.name = dto.name ?? ticketType.name;
+      ticketType.priceCredits = dto.priceCredits ?? ticketType.priceCredits;
+      ticketType.quantityTotal = nextTotal;
+      ticketType.quantityAvailable = nextTotal - sold;
+
+      try {
+        return await manager.save(ticketType);
+      } catch (error) {
+        if (isUniqueViolation(error, NAME_UNIQUE_INDEX)) {
+          throw new ConflictException('Ticket type name already taken');
+        }
+
+        throw error;
+      }
+    });
   }
 
   private scopeFor(

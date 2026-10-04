@@ -23,11 +23,10 @@ import {
 } from './dto/reservation-response.dto.js';
 import { ReservationService } from './reservation.service.js';
 
-
 @Controller('reservations')
 @UseGuards(JwtAuthGuard)
 export class ReservationController {
-  constructor(private readonly reservationService: ReservationService) { }
+  constructor(private readonly reservationService: ReservationService) {}
 
   @Post()
   async create(
