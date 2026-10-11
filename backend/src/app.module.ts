@@ -22,6 +22,7 @@ import { redisConfig } from './config/redis.config.js';
 import { RateLimitModule } from './rate-limit/rate-limit.module.js';
 import { STRICT_RATE_LIMIT } from './rate-limit/strict-rate-limit.decorator.js';
 import { RedisThrottlerStorage } from './rate-limit/redis-throttler.storage.js';
+import { QueueModule } from './queue/queue.module.js';
 
 
 @Module({
@@ -69,6 +70,7 @@ import { RedisThrottlerStorage } from './rate-limit/redis-throttler.storage.js';
         ],
       }),
     }),
+    QueueModule,
     DatabaseModule,
     HealthModule,
     // UsersModule arrives through AuthModule

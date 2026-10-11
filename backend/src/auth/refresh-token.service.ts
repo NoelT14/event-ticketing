@@ -28,7 +28,7 @@ export class RefreshTokenService {
     private readonly dataSource: DataSource,
     @Inject(authConfig.KEY)
     private readonly auth: ConfigType<typeof authConfig>,
-  ) {}
+  ) { }
 
   async issueForNewSession(userId: string): Promise<IssuedRefreshToken> {
     return this.create(this.dataSource.manager, userId, randomUUID());
@@ -112,5 +112,14 @@ export class RefreshTokenService {
     });
 
     return { value, expiresAt };
+  }
+
+  async purgeExpired(): Promise<number> {
+    const { affected } = await this.dataSource.getRepository(RefreshToken)
+      .createQueryBuilder().delete()
+      .where('expires_at < now()')
+      .execute()
+
+    return affected ?? 0;
   }
 }

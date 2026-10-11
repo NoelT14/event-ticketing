@@ -15,6 +15,8 @@ import type {
 } from './dto/ticket-type.dto.js';
 import { TicketType } from './ticket-type.entity.js';
 import { isUniqueViolation } from '../database/postgres-error.js';
+import { cacheKeys } from '../cache/cache-keys.js';
+import { CacheService } from '../cache/cache.service.js';
 
 const TICKET_TYPE_NOT_FOUND = 'Ticket type not found';
 const NAME_UNIQUE_INDEX = 'ticket_types_event_id_name_unique';
@@ -26,6 +28,7 @@ export class TicketTypeService {
     private readonly ticketTypesRepo: Repository<TicketType>,
     private readonly eventService: EventService,
     private readonly dataSource: DataSource,
+    private readonly cacheService: CacheService,
   ) { }
 
   async createForEvent(
@@ -45,6 +48,10 @@ export class TicketTypeService {
           quantityAvailable: dto.quantityTotal,
         }),
       );
+
+      // Tiers are only read inside the event detail, so that key is stale.
+      await this.cacheService.forget(cacheKeys.eventDetail(event.id));
+
       return ticket;
     } catch (error: unknown) {
       if (isUniqueViolation(error, NAME_UNIQUE_INDEX)) {
@@ -63,8 +70,7 @@ export class TicketTypeService {
     caller: AuthenticatedUser,
     dto: UpdateTicketTypeDto,
   ): Promise<TicketType> {
-    return this.dataSource.transaction(async (manager) => {
-
+    const saved = await this.dataSource.transaction(async (manager) => {
       const scoped = await manager.findOne(TicketType, {
         where: this.scopeFor(id, caller),
       });
@@ -108,6 +114,11 @@ export class TicketTypeService {
         throw error;
       }
     });
+
+    // After the commit: inside it, a read could re-cache the row being replaced.
+    await this.cacheService.forget(cacheKeys.eventDetail(saved.eventId));
+
+    return saved;
   }
 
   private scopeFor(

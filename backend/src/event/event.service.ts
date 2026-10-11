@@ -14,6 +14,8 @@ import { canReach } from '../organization/organization.service.js';
 import { EventStatus } from './events-status.js';
 import { Role } from '../users/role.js';
 import { TicketType } from '../ticket-type/ticket-type.entity.js';
+import { cacheKeys } from '../cache/cache-keys.js';
+import { CacheService } from '../cache/cache.service.js';
 
 const EVENT_NOT_FOUND = 'Event not found';
 const ORGANIZATION_NOT_FOUND = 'Organization not found';
@@ -26,7 +28,8 @@ export class EventService {
     private readonly eventsRepo: Repository<Event>,
     @InjectRepository(TicketType)
     private readonly ticketTypesRepo: Repository<TicketType>,
-  ) {}
+    private readonly cacheService: CacheService,
+  ) { }
 
   async createForOganizer(
     dto: CreateEventDto,
@@ -92,7 +95,14 @@ export class EventService {
       endsAt,
     });
 
-    return this.eventsRepo.save(event);
+    const saved = await this.eventsRepo.save(event);
+
+    await this.cacheService.forget(
+      cacheKeys.eventDetail(saved.id),
+      cacheKeys.eventsFirstPage(),
+    );
+
+    return saved;
   }
 
   async publishForCaller(
@@ -115,7 +125,15 @@ export class EventService {
 
     event.status = EventStatus.Published;
 
-    return this.eventsRepo.save(event);
+    const published = await this.eventsRepo.save(event);
+
+    await this.cacheService.forget(
+      cacheKeys.eventDetail(published.id),
+      cacheKeys.eventMissing(published.id),
+      cacheKeys.eventsFirstPage(),
+    );
+
+    return published;
   }
 
   private findScopeFor(
