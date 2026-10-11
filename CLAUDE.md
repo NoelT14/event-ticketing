@@ -11,8 +11,9 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
    database, architecture, and operations tracks). Read the section for the current phase before
    starting it.
 3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
-   and the slice-by-slice plan. `docs/PHASE_3.md` is the current one; `docs/PHASE_1.md` and
-   `docs/PHASE_2.md` are the completed records.
+   and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_5.md` are the completed
+   records. `docs/PHASE_6.md` and `docs/PHASE_7.md` are written but **not started**: treat them as
+   plans, not records, until the code exists.
 
 ### Amendments to the spec (agreed 2026-08-29)
 
@@ -313,9 +314,9 @@ Deliberately still open: no login form on the frontend (Phase 2), no rate limiti
 Phase 5, `users.role` in Phase 2 via `ALTER TABLE`, and the access token stays unrevocable for up
 to 15 minutes.
 
-### PHASE 3 — in progress (started 2026-09-06)
+### PHASE 3 — complete (2026-09-20)
 
-Events and tickets. Reasoning and the slice record are in `docs/PHASE_3.md`. Six slices planned.
+Events and tickets. Reasoning and the slice record are in `docs/PHASE_3.md`. All six slices done.
 
 **Slice 1 done (2026-09-06):** the `events` table with `DRAFT`/`PUBLISHED`, scoped writes through
 `organization_id`, and publish. 39 unit and 80 e2e tests green. Two findings worth carrying:
@@ -338,12 +339,24 @@ event creation is `POST /organizations/:id/events` so the organization id is nev
 - **Public browsing exists before rate limiting does.** Redis and a limiter arrive in Phase 5, and
   this endpoint is the concrete reason they are needed. Pagination with a hard maximum is mandatory
   from the first commit.
-- **Phase 3's reservation decrement is deliberately racy**, so Phase 4 measures a real failure
-  rather than describing one. It must be the *relative* form
-  (`SET quantity_available = quantity_available - :n` with no guard), which trips
-  `CHECK (quantity_available >= 0)` and fails loudly; the read-then-write-absolute form would
-  oversell **silently** because the constraint never fires. The naive line carries a comment naming
-  Phase 4.
+- ~~**Phase 3's reservation decrement is deliberately racy**~~ — **closed by Phase 4.** It shipped
+  as the *relative* form (`SET quantity_available = quantity_available - :n` with no guard) on
+  purpose, so Phase 4 could measure a real failure rather than describe one: that form trips
+  `CHECK (quantity_available >= 0)` and fails loudly, while the read-then-write-absolute form
+  oversells **silently** because the constraint never fires. Both forms are now pinned in
+  `test/concurrency-baseline.e2e-spec.ts`, which asserts the broken behaviour so the race stays
+  documented instead of remembered.
+
+**Slices 2 to 6 (2026-09-07 to 2026-09-20):** ticket types with a unique name per event,
+public browsing with pagination and a hard maximum, event details with their tiers, reservations
+holding inventory while `PENDING`, the credits ledger with an `ADMIN` grant, and payments
+confirming a reservation by deducting credits. Five migrations
+(`ticket_types`, `add_credits_to_users`, `reservations`, `payments`, plus `events` from slice 1).
+
+One rule earned here and applied everywhere since: **let the constraint decide, then translate.**
+A `CHECK` or a unique index is the only thing that holds under concurrency, so the service never
+checks first; it writes, catches the specific SQLSTATE, and converts it to a domain error. Checking
+first is a check-then-act race wearing a validation costume.
 
 ### PHASE 2 — complete (2026-09-06)
 
@@ -385,3 +398,78 @@ Decisions confirmed by the owner on 2026-08-30, now locked:
   against existing rows with no backfill.
 - **Phase 2 builds the mechanism and applies it only to resources that exist today.** Authorization
   rules for events, ticket types and reservations belong to Phase 3, where those entities are born.
+
+### PHASE 4 — complete (2026-10-04)
+
+Transactions and concurrency. Reasoning, the EXPLAIN output and the strategy comparison are in
+`docs/PHASE_4.md`. Committed as `d9e90ae`.
+
+**Both writers on the hot row are protected, with different tools, because they make different
+decisions.** The buyer decrements through a single conditional `UPDATE` whose guard lives in the
+`WHERE` (`quantity_available >= :quantity`), so Postgres decides under the row lock and
+`affected === 0` *is* the sold-out answer rather than an error. The organizer editing capacity
+cannot use that form — it needs the current value to compute the new one — so `updateForCaller`
+became transactional and takes the row with `pessimistic_write`. One phase, two mechanisms, and
+that is the point.
+
+Three things worth carrying forward:
+- **`EvalPlanQual` is what makes the conditional `UPDATE` correct without a retry loop.** Under
+  READ COMMITTED a blocked `UPDATE` re-checks its `WHERE` against the new row version once the lock
+  is released, so the guard cannot be evaluated against stale data. Without that guarantee the
+  single statement would be as racy as check-then-act.
+- **A regression test must be proven against the broken code.** The capacity-edit tests were
+  verified by reverting the fix: `expected 515 to be 510` and `expected 42 to be 45`. A green test
+  nobody has ever seen fail proves nothing.
+- **Authorization and locking must be two separate queries.** The scoped lookup joins `events` and
+  a locking read cannot join, so `updateForCaller` authorizes first, then re-reads the row
+  `FOR UPDATE`. The arithmetic runs on the locked values, never on the scoped ones.
+
+`src/database/with-retry.ts` retries only serialization failures (`40001`) and deadlocks (`40P01`),
+never a `ConflictException` and never a unique violation: retrying a business rejection only
+rejects again. Lock ordering is fixed at `ticket_types` then `users`, which is what
+`test/deadlock.e2e-spec.ts` exists to hold in place.
+
+### PHASE 5 — complete (2026-10-11)
+
+Redis, caching, rate limiting and BullMQ. `docs/PHASE_5.md` holds the complete code of every file;
+the version with the lesson and the reasoning is `git show 96da660:backend/docs/PHASE_5.md`.
+Committed as `8f63f77`, `480d650` and `a1aa84b`.
+
+Delivered and verified: Redis 8 in Compose with `noeviction` and AOF; one global `ioredis` client
+shared by the cache, the limiter and the health probe; cache-aside over the **mapped response DTO**
+in the controller rather than over entities; invalidation by delete, always after the commit;
+negative caching for events that do not exist; single-flight with `SET NX PX`; a fixed-window
+limiter as a Lua script with two throttlers (`default`, and a stricter `auth` applied by
+`@StrictRateLimit()` on login and register); and a BullMQ maintenance queue whose one job purges
+expired refresh tokens hourly. 48 unit and 225 e2e tests green, typecheck and lint clean, and one
+scheduler in `bull:maintenance:repeat` after eighteen application boots.
+
+Five things worth carrying forward:
+- **Fail-open without a timeout is not fail-open; it is a hang.** With `maxRetriesPerRequest: null`
+  and the offline queue open, ioredis holds commands pending forever while Redis is down: `GET`
+  never settles, so every `catch` below it is unreachable and the cache's own promise — slower,
+  never broken — is false. Measured: 3000 ms still pending against 1 ms rejecting. The client needs
+  `enableOfflineQueue: false`, a small `maxRetriesPerRequest` **and** `commandTimeout`, because the
+  three cover three different failures (socket down, in flight when it died, server wedged).
+- **BullMQ does not share the client.** Given plain `{ host, port }` it opens its own connections
+  and sets `maxRetriesPerRequest: null` itself, because its workers block on reads. `null` on the
+  shared client therefore buys nothing and breaks everything else on it.
+- **`upsertJobScheduler` under a fixed id, never `repeat` with a derived `jobId`.** BullMQ 6 removed
+  `repeat` from `JobsOptions`, and a `jobId` that varies (a day stamp, say) stacks a new schedule on
+  every restart while the old ones keep firing.
+- **A lock is released by compare-and-delete, never by a bare `DEL`.** A `load()` slower than the
+  lock's TTL means the lock may already belong to someone else, and an unconditional `DEL` hands it
+  to a third caller while the second is still working. The holder writes a random token and a Lua
+  script deletes only on a match.
+- **Cache the response, not the entity.** An entity round-tripped through JSON hands the mapper a
+  string where it expects a `Date`, and `JSON.stringify` keeps fields that `@Exclude()` would have
+  dropped, so a cached plain object bypasses `ClassSerializerInterceptor` and leaks them. Caching
+  per route is also the only way it stays impossible to cache a response that depends on who asked.
+
+Deliberately still open: cache and queue share one Redis under `noeviction`, so unbounded cache
+growth would block `queue.add()` and the limiter's own writes, and the limiter then fails open —
+the production answer is two instances (cache `allkeys-lru`, queue `noeviction`) and the decision is
+deferred; `X-Forwarded-For` and `trust proxy` stay untouched until Nginx arrives in Phase 11, so the
+limiter keys on the socket address; and `npm audit` reports four production advisories in the
+Express 5 chain under `@nestjs/platform-express` (`proxy-addr` critical, `multer`, `qs`), none of
+them from the Redis packages.

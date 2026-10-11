@@ -1,18 +1,14 @@
 # Faza 5 — Redis, Caching, Rate Limiting, BullMQ
 
-Përmbajtja e plotë e çdo fajli, në rendin e ndërtimit. Pa diff: çdo bllok është
-fajli i mbaruar, ashtu si duhet të rrijë në disk kur Faza 5 është gati.
+Përmbajtja e plotë e çdo fajli, në rendin e ndërtimit, **nxjerrë nga kodi i
+commit-uar** (`a1aa84b`). Nuk është kopje e një drafti: është ajo që rri në disk
+dhe ajo që lëshoi testet më poshtë. Po ndryshon kodi, ri-nxirre dokumentin.
 
-Për fajlat që **ekzistojnë**, blloku është gjendja përfundimtare e tyre — pra
-hapi je ti që e sjell fajlin në atë gjendje, nuk ke pse e shkruan nga zero.
-Rreshti nën titull të thotë çfarë preket në të.
+Faza 5 është e mbaruar. Shënimi i fazës rri te `CLAUDE.md`; versioni me
+leksionin dhe arsyetimin te `git show 96da660:backend/docs/PHASE_5.md`.
 
-## Dy fajla janë ndrequr pas një rishikimi të dytë
-
-| Fajli | Çfarë ndryshoi | Pse |
-| --- | --- | --- |
-| `src/redis/redis.module.ts` | `enableOfflineQueue: false`, `maxRetriesPerRequest: 1`, `commandTimeout` | Me `maxRetriesPerRequest: null` dhe offline queue të hapur, `GET` **varet** kur Redis bie — nuk dështon. Provuar: 3000 ms pending kundrejt 1 ms refuzim. Pa këtë, asnjë `try/catch` më poshtë nuk arrihet, dhe fail-open i rate limiter-it e health-i `degraded` nuk ndodhin kurrë. |
-| `src/cache/cache.service.ts` | lock-u mban token dhe lirohet me Lua compare-and-delete | `DEL` i pakushtëzuar fshin lock-un e një procesi tjetër nëse `load()` kalon `LOCK_MS`. |
+Commit-et: `8f63f77` (rate limiting), `480d650` (riorganizim), `a1aa84b`
+(cache dhe queue).
 
 ## Rendi
 
@@ -46,13 +42,8 @@ Rreshti nën titull të thotë çfarë preket në të.
 | 26 | `backend/test/cache.e2e-spec.ts` | **e re** |
 | 27 | `backend/test/rate-limit.e2e-spec.ts` | **e re** |
 
-E provuar me këtë kod: `tsc --noEmit` pastër, `oxlint` 0 errors, `npm test`
-48/48, `tsc -p tsconfig.build.json` pastër. E2E-të (225) presin Docker-in.
-
-Jashtë dokumentit: `test/concurrency-strategies.e2e-spec.ts` (nuk ka ndryshim
-real, vetëm riformatim Prettier) dhe `package-lock.json` (gjenerohet).
-
-Versioni me leksionin dhe arsyetimin: `git show 96da660:backend/docs/PHASE_5.md`.
+Jashtë dokumentit: `test/concurrency-strategies.e2e-spec.ts` (vetëm riformatim,
+pa ndryshim real) dhe `package-lock.json` (gjenerohet nga `npm install`).
 
 ## 0. Paketat
 
@@ -60,12 +51,10 @@ Versioni me leksionin dhe arsyetimin: `git show 96da660:backend/docs/PHASE_5.md`
 npm install ioredis @nestjs/throttler bullmq @nestjs/bullmq
 ```
 
-Versionet që dalin në `package.json`:
-
 ```json
 "@nestjs/bullmq": "^12.0.0",
 "@nestjs/throttler": "^6.7.1",
-"bullmq": "^6.3.11",
+"bullmq": "^6.3.12",
 "ioredis": "^5.11.1",
 ```
 
@@ -109,22 +98,16 @@ services:
       start_period: 10s
 
   redis:
-    # Alpine here but not for Postgres: the glibc collation argument above is
-    # about index ordering, and Redis sorts nothing by language.
     image: redis:8-alpine
     container_name: event-ticketing-redis
     restart: unless-stopped
-    # noeviction because BullMQ requires it: queue data is pending work, not
-    # cache, and allkeys-lru would drop jobs when memory fills. Every cache key
-    # carries its own TTL instead. appendonly so queued jobs survive a restart.
     command: >
       redis-server
       --maxmemory 256mb
       --maxmemory-policy noeviction
       --appendonly yes
+
     ports:
-      # Loopback only, same reasoning as Postgres. An exposed Redis with no
-      # password is one of the most common ways a server is taken over.
       - "127.0.0.1:${REDIS_PORT}:6379"
     volumes:
       - redis_data:/data
@@ -141,7 +124,7 @@ volumes:
 
 ## 2. `.env.example`
 
-*fajl ekzistues* — Tetë rreshta të rinj në fund. Të njëjtat shko edhe te `.env`.
+*fajl ekzistues* — Tetë rreshta të rinj. Të njëjtat shkojnë edhe te `.env`.
 
 ```bash
 # Copy to .env and adjust. .env is gitignored and must never be committed.
@@ -176,7 +159,7 @@ CACHE_TTL_SECONDS=30
 CACHE_DETAIL_TTL_SECONDS=10
 CACHE_MISSING_TTL_SECONDS=10
 
-# Rate limiting. The public browse routes are the reason this exists.
+# Rate limiting.
 RATE_LIMIT_WINDOW_SECONDS=60
 RATE_LIMIT_MAX=120
 RATE_LIMIT_AUTH_MAX=10
@@ -340,6 +323,7 @@ export class EnvironmentVariables {
   @IsInt()
   @Min(1)
   RATE_LIMIT_AUTH_MAX: number;
+
 }
 
 /**
@@ -376,92 +360,83 @@ export function validateEnv(
 import { registerAs } from '@nestjs/config';
 import { requiredEnv } from './required-env.js';
 
-/**
- * Its own namespace, unlike STARTING_CREDITS which joined `app`: these are
- * seven values that belong to one dependency, and renaming any of them should
- * touch this file alone.
- */
+
 export const redisConfig = registerAs('redis', () => ({
-  host: requiredEnv('REDIS_HOST'),
-  port: Number(requiredEnv('REDIS_PORT')),
+    host: requiredEnv('REDIS_HOST'),
+    port: Number(requiredEnv('REDIS_PORT')),
 
-  cacheTtlSeconds: Number(requiredEnv('CACHE_TTL_SECONDS')),
-  cacheDetailTtlSeconds: Number(requiredEnv('CACHE_DETAIL_TTL_SECONDS')),
-  cacheMissingTtlSeconds: Number(requiredEnv('CACHE_MISSING_TTL_SECONDS')),
+    cacheTtlSeconds: Number(requiredEnv('CACHE_TTL_SECONDS')),
+    cacheDetailTtlSeconds: Number(requiredEnv('CACHE_DETAIL_TTL_SECONDS')),
+    cacheMissingTtlSeconds: Number(requiredEnv('CACHE_MISSING_TTL_SECONDS')),
 
-  rateLimitWindowSeconds: Number(requiredEnv('RATE_LIMIT_WINDOW_SECONDS')),
-  rateLimitMax: Number(requiredEnv('RATE_LIMIT_MAX')),
-  rateLimitAuthMax: Number(requiredEnv('RATE_LIMIT_AUTH_MAX')),
+    rateLimitWindowSeconds: Number(requiredEnv('RATE_LIMIT_WINDOW_SECONDS')),
+    rateLimitMax: Number(requiredEnv('RATE_LIMIT_MAX')),
+    rateLimitAuthMax: Number(requiredEnv('RATE_LIMIT_AUTH_MAX')),
 }));
 ```
 
 ## 5. `backend/src/redis/redis.module.ts`
 
-*fajl i ri* — Ndrequr: shih tabelën në kokë.
+*fajl i ri* — Tri opsionet fail-fast janë arsyeja që cache-i nuk e varon kërkesën.
 
 ```ts
 import {
-  Global,
-  Inject,
-  Logger,
-  Module,
-  type OnApplicationShutdown,
+    Global,
+    Inject,
+    Logger,
+    Module,
+    type OnApplicationShutdown,
 } from '@nestjs/common';
 import { ConfigModule, type ConfigType } from '@nestjs/config';
 import { Redis } from 'ioredis';
 import { redisConfig } from '../config/redis.config.js';
 
-export const REDIS = 'REDIS_CLIENT';
 
-// Localhost round trip. Long enough that a busy server is not called dead,
-// short enough that a wedged one does not become the request's latency.
+export const REDIS = 'REDIS_CLIENT'
+
 const COMMAND_TIMEOUT_MS = 200;
 
-/**
- * One client for the cache, the rate limiter and the health probe. BullMQ is
- * NOT on it: BullModule is given plain `{ host, port }` and opens its own
- * connections, because its workers block on reads and a blocking connection
- * cannot be shared.
- */
+
+
 @Global()
 @Module({
-  imports: [ConfigModule.forFeature(redisConfig)],
-  providers: [
-    {
-      provide: REDIS,
-      inject: [redisConfig.KEY],
-      useFactory: (config: ConfigType<typeof redisConfig>): Redis =>
-        new Redis({
-          host: config.host,
-          port: config.port,
-          // Fail fast, in three different ways, because every caller here
-          // treats a rejection as a miss and a pending promise is not one.
-          // Socket down: reject instead of queueing the command.
-          enableOfflineQueue: false,
-          // In flight when the socket died: reject after one retry.
-          maxRetriesPerRequest: 1,
-          // Socket open, server wedged: neither option above fires.
-          commandTimeout: COMMAND_TIMEOUT_MS,
-          enableReadyCheck: true,
-        }),
-    },
-  ],
-  exports: [REDIS],
+    imports: [ConfigModule.forFeature(redisConfig)],
+    providers: [
+        {
+            provide: REDIS,
+            inject: [redisConfig.KEY],
+            useFactory: (config: ConfigType<typeof redisConfig>): Redis =>
+                new Redis({
+                    host: config.host,
+                    port: config.port,
+                    // Fail fast, in three different ways, because every caller here
+                    // treats a rejection as a miss and a pending promise is not one.
+                    // Socket down: reject instead of queueing the command.
+                    enableOfflineQueue: false,
+                    // In flight when the socket died: reject after one retry.
+                    maxRetriesPerRequest: 1,
+                    // Socket open, server wedged: neither option above fires.
+                    commandTimeout: COMMAND_TIMEOUT_MS,
+                    enableReadyCheck: true,
+                }),
+        },
+    ],
+    exports: [REDIS],
 })
+
 export class RedisModule implements OnApplicationShutdown {
-  private readonly logger = new Logger(RedisModule.name);
+    private readonly logger = new Logger(RedisModule.name);
+    constructor(@Inject(REDIS) private readonly redis: Redis) { }
 
-  constructor(@Inject(REDIS) private readonly redis: Redis) {}
+    async onApplicationShutdown(): Promise<void> {
+        this.logger.log('Closing Redis connection');
 
-  async onApplicationShutdown(): Promise<void> {
-    this.logger.log('Closing Redis connection');
-
-    try {
-      await this.redis.quit();
-    } catch {
-      this.redis.disconnect();
+        try {
+            await this.redis.quit();
+        } catch {
+            this.redis.disconnect();
+        }
     }
-  }
 }
 ```
 
@@ -477,11 +452,12 @@ import {
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { SkipThrottle } from '@nestjs/throttler';
 import { InjectDataSource } from '@nestjs/typeorm';
-import type { Redis } from 'ioredis';
 import { DataSource } from 'typeorm';
+import { SkipThrottle } from '@nestjs/throttler';
 import { REDIS } from '../redis/redis.module.js';
+import type { Redis } from 'ioredis';
+
 
 type DependencyState = 'up' | 'down';
 
@@ -493,11 +469,10 @@ interface HealthReport {
 }
 
 /**
- * Still hand-written at Phase 5. Two dependencies do not justify a third
- * package; what `@nestjs/terminus` actually brings is the liveness versus
- * readiness split, and containers are what need that. Revisit at Phase 10.
+ * Hand-written rather than `@nestjs/terminus`, which earns its place once there
+ * are several dependencies to report on and containers need a liveness versus
+ * readiness split. Today there is exactly one dependency.
  */
-// A probe hitting this every few seconds must not consume the budget.
 @SkipThrottle()
 @Controller('health')
 export class HealthController {
@@ -508,7 +483,7 @@ export class HealthController {
     private readonly dataSource: DataSource,
     @Inject(REDIS)
     private readonly redis: Redis,
-  ) {}
+  ) { }
 
   @Get()
   async check(): Promise<HealthReport> {
@@ -558,6 +533,8 @@ export class HealthController {
       );
       return 'down';
     }
+
+
   }
 
   private async pingCache(): Promise<DependencyState> {
@@ -579,94 +556,75 @@ export class HealthController {
 *fajl i ri*
 
 ```ts
+
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { ThrottlerStorage } from '@nestjs/throttler';
 import type { Redis } from 'ioredis';
 import { REDIS } from '../redis/redis.module.js';
 
-// The package does not re-export this type from its root, and reaching into
-// dist/ is how the rxjs-internal import bug happened. Derive it instead.
 type ThrottlerRecord = Awaited<ReturnType<ThrottlerStorage['increment']>>;
 
-/**
- * INCR and PEXPIRE as one command. Split into two round trips, a process that
- * dies between them leaves a counter with no expiry — an address blocked
- * forever. Redis runs a script as a single command, so that state cannot form.
- *
- * KEYS[1] = counter key, ARGV[1] = window in milliseconds.
- */
+
 const INCREMENT = `
 local hits = redis.call('INCR', KEYS[1])
 
 if hits == 1 then
-  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[1])
 end
 
 return { hits, redis.call('PTTL', KEYS[1]) }
-`;
+    `;
 
-/**
- * Fixed window, with the known limitation accepted: 120 requests at the end of
- * one window plus 120 at the start of the next is 240 inside a second. A
- * sliding window log fixes it at the cost of a sorted set per client. Against
- * abuse, twice the limit for an instant is still orders of magnitude below an
- * unthrottled loop.
- */
+
 @Injectable()
 export class RedisThrottlerStorage implements ThrottlerStorage {
-  private readonly logger = new Logger(RedisThrottlerStorage.name);
+    private readonly logger = new Logger(RedisThrottlerStorage.name);
 
-  constructor(@Inject(REDIS) private readonly redis: Redis) {}
+    constructor(@Inject(REDIS) private readonly redis: Redis) { }
 
-  // ttl and blockDuration arrive in MILLISECONDS; timeToExpire is returned in
-  // seconds. Verified against @nestjs/throttler 6.x, not assumed.
-  async increment(
-    key: string,
-    ttl: number,
-    limit: number,
-    blockDuration: number,
-    throttlerName: string,
-  ): Promise<ThrottlerRecord> {
-    const windowKey = `ratelimit:${throttlerName}:${key}`;
+    async increment(
+        key: string,
+        ttl: number,
+        limit: number,
+        blockDuration: number,
+        throttlerName: string,
+    ): Promise<ThrottlerRecord> {
+        const windowKey = `ratelimit:${throttlerName}:${key}`;
 
-    try {
-      const [hits, ttlMs] = (await this.redis.eval(
-        INCREMENT,
-        1,
-        windowKey,
-        String(ttl),
-      )) as [number, number];
+        try {
+            const [hits, ttlMs] = (await this.redis.eval(
+                INCREMENT,
+                1,
+                windowKey,
+                String(ttl),
+            )) as [number, number];
 
-      const timeToExpire = Math.max(0, Math.ceil(ttlMs / 1000));
-      const isBlocked = hits > limit;
+            const timeToExpire = Math.max(0, Math.ceil(ttlMs / 1000));
+            const isBlocked = hits > limit;
 
-      return {
-        totalHits: hits,
-        timeToExpire,
-        isBlocked,
-        timeToBlockExpire: isBlocked
-          ? Math.max(timeToExpire, Math.ceil(blockDuration / 1000))
-          : 0,
-      };
-    } catch (error) {
-      // FAIL OPEN. Redis down with fail-closed guarantees a total outage of the
-      // public site, from a dependency the project calls "a copy that may be
-      // lost". Logged at error, because running unprotected is a real
-      // condition somebody has to know about.
-      this.logger.error(
-        'Rate limit storage unavailable, allowing the request',
-        error instanceof Error ? error.stack : String(error),
-      );
+            return {
+                totalHits: hits,
+                timeToExpire,
+                isBlocked,
+                timeToBlockExpire: isBlocked
+                    ? Math.max(timeToExpire, Math.ceil(blockDuration / 1000))
+                    : 0,
+            };
+        } catch (error) {
 
-      return {
-        totalHits: 0,
-        timeToExpire: Math.ceil(ttl / 1000),
-        isBlocked: false,
-        
-        timeToBlockExpire: 0,
-      };
+            this.logger.error(
+                'Rate limit storage unavailable, allowing the request',
+                error instanceof Error ? error.stack : String(error),
+            );
+
+            return {
+                totalHits: 0,
+                timeToExpire: Math.ceil(ttl / 1000),
+                isBlocked: false,
+                timeToBlockExpire: 0,
+            };
+        }
     }
-  }
 }
 ```
 
@@ -675,16 +633,14 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
 *fajl i ri*
 
 ```ts
-import { SetMetadata } from '@nestjs/common';
+import { SetMetadata } from "@nestjs/common";
+
+
 
 export const STRICT_RATE_LIMIT = 'strictRateLimit';
 
-/**
- * Marks a route for the tighter `auth` throttler. Same shape as @Roles: pure
- * metadata, read by something else — here by the throttler's own skipIf.
- */
 export const StrictRateLimit = (): MethodDecorator =>
-  SetMetadata(STRICT_RATE_LIMIT, true);
+    SetMetadata(STRICT_RATE_LIMIT, true);
 ```
 
 ## 9. `backend/src/rate-limit/rate-limit.module.ts`
@@ -698,34 +654,28 @@ import { RedisThrottlerStorage } from './redis-throttler.storage.js';
 // A module of its own so ThrottlerModule.forRootAsync can import it without
 // depending on the module that registers the throttler.
 @Module({
-  providers: [RedisThrottlerStorage],
-  exports: [RedisThrottlerStorage],
+    providers: [RedisThrottlerStorage],
+    exports: [RedisThrottlerStorage],
 })
-export class RateLimitModule {}
+export class RateLimitModule { }
 ```
-//e ke lon ktu
+
 ## 10. `backend/src/cache/cache-keys.ts`
 
 *fajl i ri*
 
 ```ts
-/**
- * Only the first page is cached, and that is the condition that makes
- * `maxmemory-policy noeviction` safe: `limit x offset` is an unbounded key
- * space, and under noeviction a full memory means writes start failing —
- * including the queue's. Deep pages go straight to Postgres, where the Phase 3
- * EXPLAIN already showed the index being abandoned anyway.
- */
+
 export const cacheKeys = {
-  eventsFirstPage: (): string => 'cache:events:list',
-  eventDetail: (id: string): string => `cache:events:${id}`,
-  eventMissing: (id: string): string => `cache:events:${id}:missing`,
+    eventsFirstPage: (): string => 'cache:events:list',
+    eventDetail: (id: string): string => `cache:events:${id}`,
+    eventMissing: (id: string): string => `cache:events:${id}:missing`,
 } as const;
 ```
 
 ## 11. `backend/src/cache/cache.service.ts`
 
-*fajl i ri* — Ndrequr: shih tabelën në kokë.
+*fajl i ri* — Lock-u mban token dhe lirohet me compare-and-delete.
 
 ```ts
 import { randomUUID } from 'node:crypto';
@@ -739,13 +689,7 @@ const LOCK_MS = 5000;
 const WAIT_STEP_MS = 25;
 const WAIT_STEPS = 8;
 
-/**
- * Release only our own lock. A `load()` slower than LOCK_MS means the lock has
- * already expired and may belong to another caller, and an unconditional DEL
- * would then hand a third caller the lock while the second is still working.
- *
- * KEYS[1] = lock key, ARGV[1] = the token we wrote.
- */
+
 const RELEASE = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('DEL', KEYS[1])
@@ -754,174 +698,155 @@ end
 return 0
 `;
 
-/**
- * Cache-aside, written by hand at the service layer rather than as an
- * interceptor over every GET. An interceptor cannot know whether a response
- * depends on who asked, and putting one on GET /reservations would serve one
- * user's rows to another — a security incident from a line that looks like an
- * optimisation.
- *
- * Every read and every write is wrapped: Redis being down makes the
- * application slower, never broken. That promise rests on the client being
- * configured to reject rather than queue — see `redis.module.ts`.
- */
+
+
 @Injectable()
 export class CacheService {
-  private readonly logger = new Logger(CacheService.name);
 
-  constructor(
-    @Inject(REDIS) private readonly redis: Redis,
-    @Inject(redisConfig.KEY)
-    private readonly config: ConfigType<typeof redisConfig>,
-  ) {}
+    private readonly logger = new Logger(CacheService.name)
 
-  async read<T>(key: string): Promise<T | null> {
-    try {
-      const cached = await this.redis.get(key);
+    constructor(
+        @Inject(REDIS) private readonly redis: Redis,
+        @Inject(redisConfig.KEY)
+        private readonly config: ConfigType<typeof redisConfig>
+    ) { }
 
-      return cached === null ? null : (JSON.parse(cached) as T);
-    } catch (error) {
-      this.logger.error(`Cache read failed for ${key}`, this.stack(error));
-      return null;
-    }
-  }
+    async read<T>(key: string): Promise<T | null> {
+        try {
+            const cached = await this.redis.get(key);
 
-  async write(key: string, value: unknown, ttlSeconds: number): Promise<void> {
-    try {
-      // EX is not optional. A key with no TTL is a bug that never surfaces:
-      // if an invalidation is ever missed, that key stays wrong forever.
-      await this.redis.set(key, JSON.stringify(value), 'EX', ttlSeconds);
-    } catch (error) {
-      this.logger.error(`Cache write failed for ${key}`, this.stack(error));
-    }
-  }
-
-  async exists(key: string): Promise<boolean> {
-    try {
-      return (await this.redis.exists(key)) === 1;
-    } catch (error) {
-      this.logger.error(`Cache exists failed for ${key}`, this.stack(error));
-      return false;
-    }
-  }
-
-  async remember(key: string, ttlSeconds: number): Promise<void> {
-    try {
-      await this.redis.set(key, '1', 'EX', ttlSeconds);
-    } catch (error) {
-      this.logger.error(`Cache mark failed for ${key}`, this.stack(error));
-    }
-  }
-
-  /**
-   * A failed invalidation is worse than it looks, so it is logged at error:
-   * after it, the TTL is the only thing that will ever fix that key.
-   */
-  async forget(...keys: string[]): Promise<void> {
-    if (keys.length === 0) {
-      return;
+            return cached === null ? null : (JSON.parse(cached) as T)
+        }
+        catch (error) {
+            this.logger.error(
+                `Cache read failed for ${key}`,
+                this.stack(error)
+            );
+            return null
+        }
     }
 
-    try {
-      await this.redis.del(...keys);
-    } catch (error) {
-      this.logger.error(
-        `Cache invalidation failed for ${keys.join(', ')}`,
-        this.stack(error),
-      );
-    }
-  }
 
-  /**
-   * Single-flight. When a hot key expires, every concurrent request misses at
-   * once and they all query the database — the cache causing the spike it
-   * exists to prevent. Only one caller recomputes; the rest wait briefly and
-   * re-read.
-   */
-  async wrap<T>(
-    key: string,
-    load: () => Promise<T>,
-    ttlSeconds = this.config.cacheTtlSeconds,
-  ): Promise<T> {
-    const cached = await this.read<T>(key);
-
-    if (cached !== null) {
-      return cached;
+    async write(key: string, value: unknown, ttlSeconds: number): Promise<void> {
+        try {
+            // EX is not optional. A key with no TTL is a bug that never surfaces:
+            // if an invalidation is ever missed, that key stays wrong forever.
+            await this.redis.set(key, JSON.stringify(value), 'EX', ttlSeconds);
+        } catch (error) {
+            this.logger.error(`Cache write failed for ${key}`, this.stack(error));
+        }
     }
 
-    const lockKey = `${key}:lock`;
-
-    // NX gives exactly one winner, atomically. PX is mandatory: a crashed
-    // winner must not hold the lock forever.
-    const token = await this.acquire(lockKey);
-
-    if (token === null) {
-      const refreshed = await this.waitFor<T>(key);
-
-      if (refreshed !== null) {
-        return refreshed;
-      }
-      // The winner was slow or died. One extra query is not a disaster; this
-      // degrades to the uncached behaviour, which is slow and correct.
+    async exists(key: string): Promise<boolean> {
+        try {
+            return (await this.redis.exists(key)) === 1;
+        } catch (error) {
+            this.logger.error(`Cache exists failed for ${key}`, this.stack(error));
+            return false;
+        }
     }
 
-    try {
-      const value = await load();
-
-      await this.write(key, value, ttlSeconds);
-
-      return value;
-    } finally {
-      // finally, not after the await: a load() that throws must not leave
-      // every other caller waiting out the lock.
-      if (token !== null) {
-        await this.release(lockKey, token);
-      }
-    }
-  }
-
-  private async acquire(lockKey: string): Promise<string | null> {
-    const token = randomUUID();
-
-    try {
-      const won = await this.redis.set(lockKey, token, 'PX', LOCK_MS, 'NX');
-
-      return won === null ? null : token;
-    } catch (error) {
-      this.logger.error(`Cache lock failed for ${lockKey}`, this.stack(error));
-      // Could not coordinate, so do the work rather than wait on nothing.
-      return token;
-    }
-  }
-
-  private async release(lockKey: string, token: string): Promise<void> {
-    try {
-      await this.redis.eval(RELEASE, 1, lockKey, token);
-    } catch (error) {
-      // Self-healing: PX expires it. Worth a line, not an error.
-      this.logger.warn(`Cache unlock failed for ${lockKey}`, this.stack(error));
-    }
-  }
-
-  private async waitFor<T>(key: string): Promise<T | null> {
-    for (let step = 0; step < WAIT_STEPS; step += 1) {
-      await new Promise((resolve) => setTimeout(resolve, WAIT_STEP_MS));
-
-      const value = await this.read<T>(key);
-
-      if (value !== null) {
-        return value;
-      }
+    async remember(key: string, ttlSeconds: number): Promise<void> {
+        try {
+            await this.redis.set(key, '1', 'EX', ttlSeconds);
+        } catch (error) {
+            this.logger.error(`Cache mark failed for ${key}`, this.stack(error));
+        }
     }
 
-    return null;
-  }
+    async forget(...keys: string[]): Promise<void> {
+        if (keys.length === 0) {
+            return;
+        }
 
-  private stack(error: unknown): string {
-    return error instanceof Error
-      ? (error.stack ?? error.message)
-      : String(error);
-  }
+        try {
+            await this.redis.del(...keys);
+        } catch (error) {
+            this.logger.error(
+                `Cache invalidation failed for ${keys.join(', ')}`,
+                this.stack(error)
+            );
+        }
+    }
+
+    async wrap<T>(
+        key: string,
+        load: () => Promise<T>,
+        ttlSeconds = this.config.cacheTtlSeconds,
+    ): Promise<T> {
+        const cached = await this.read<T>(key);
+
+        if (cached !== null) {
+            return cached;
+        }
+
+        const lockKey = `${key}:lock`;
+        const token = await this.acquire(lockKey);
+        if (token === null) {
+            const refreshed = await this.waitFor<T>(key);
+
+            if (refreshed !== null) {
+                return refreshed;
+            }
+        }
+
+        try {
+            const value = await load();
+
+            await this.write(key, value, ttlSeconds);
+            return value;
+        }
+        finally {
+            if (token !== null) {
+                await this.release(lockKey, token);
+            }
+        }
+
+    }
+
+
+
+    private async acquire(lockKey: string): Promise<string | null> {
+        const token = randomUUID();
+
+        try {
+            const won = await this.redis.set(lockKey, token, 'PX', LOCK_MS, 'NX');
+
+            return won === null ? null : token;
+        } catch (error) {
+            this.logger.error(`Cache lock failed for ${lockKey}`, this.stack(error));
+            // Could not coordinate, so do the work rather than wait on nothing.
+            return token;
+        }
+    }
+
+    private async release(lockKey: string, token: string): Promise<void> {
+        try {
+            await this.redis.eval(RELEASE, 1, lockKey, token);
+        } catch (error) {
+            this.logger.warn(`Cache unlock failed for ${lockKey}`, this.stack(error));
+        }
+    }
+
+    private async waitFor<T>(key: string): Promise<T | null> {
+        for (let step = 0; step < WAIT_STEPS; step += 1) {
+            await new Promise((resolve) => setTimeout(resolve, WAIT_STEP_MS));
+
+            const value = await this.read<T>(key);
+
+            if (value !== null) {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    private stack(error: unknown): string {
+        return error instanceof Error
+            ? (error.stack ?? error.message)
+            : String(error);
+    }
+
 }
 ```
 
@@ -939,11 +864,11 @@ import { CacheService } from './cache.service.js';
 // should not have to re-import plumbing to get it.
 @Global()
 @Module({
-  imports: [ConfigModule.forFeature(redisConfig)],
-  providers: [CacheService],
-  exports: [CacheService],
+    imports: [ConfigModule.forFeature(redisConfig)],
+    providers: [CacheService],
+    exports: [CacheService],
 })
-export class CacheModule {}
+export class CacheModule { }
 ```
 
 ## 13. `backend/src/common/dto/pagination-query.dto.ts`
@@ -956,7 +881,6 @@ import { IsInt, Min, Max, IsOptional } from 'class-validator';
 
 export const MAX_PAGE_SIZE = 50;
 export const DEFAULT_PAGE_SIZE = 20;
-
 export class PaginationQueryDto {
   @Type(() => Number)
   @IsInt()
@@ -975,14 +899,12 @@ export class PaginationQueryDto {
 
 ## 14. `backend/src/app.module.ts`
 
-*fajl ekzistues* — Lidhja e të gjithave: katër module të reja, dy throttler, një guard global.
+*fajl ekzistues* — Lidhja e të gjithave: katër module, dy throttler, një guard global.
 
 ```ts
 import { Module, ValidationPipe } from '@nestjs/common';
-import { ConfigModule, type ConfigType } from '@nestjs/config';
-import { APP_FILTER, APP_GUARD, APP_PIPE } from '@nestjs/core';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
-import { Reflector } from '@nestjs/core';
+import { ConfigModule, ConfigType } from '@nestjs/config';
+import { APP_FILTER, APP_GUARD, APP_PIPE, Reflector } from '@nestjs/core';
 import { AuthModule } from './auth/auth.module.js';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter.js';
 import { validationExceptionFactory } from './common/validation/validation-exception-factory.js';
@@ -997,20 +919,21 @@ import { EventModule } from './event/event.module.js';
 import { TicketTypeModule } from './ticket-type/ticket-type.module.js';
 import { CreditsModule } from './credits/credits.module.js';
 import { ReservationModule } from './reservation/reservation.module.js';
-import { CacheModule } from './cache/cache.module.js';
-import { QueueModule } from './queue/queue.module.js';
-import { RateLimitModule } from './rate-limit/rate-limit.module.js';
 import { RedisModule } from './redis/redis.module.js';
-import { RedisThrottlerStorage } from './rate-limit/redis-throttler.storage.js';
+import { CacheModule } from './cache/cache.module.js';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { redisConfig } from './config/redis.config.js';
+import { RateLimitModule } from './rate-limit/rate-limit.module.js';
 import { STRICT_RATE_LIMIT } from './rate-limit/strict-rate-limit.decorator.js';
+import { RedisThrottlerStorage } from './rate-limit/redis-throttler.storage.js';
+import { QueueModule } from './queue/queue.module.js';
+
 
 @Module({
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
       cache: true,
-
       // One .env at the repository root is the single source of truth for both
       // Docker Compose and this application, so the database credentials cannot
       // drift apart. Resolved against the working directory, which is
@@ -1021,13 +944,8 @@ import { STRICT_RATE_LIMIT } from './rate-limit/strict-rate-limit.decorator.js';
       load: [appConfig, databaseConfig, authConfig, redisConfig],
       validate: validateEnv,
     }),
-    DatabaseModule,
     RedisModule,
     CacheModule,
-
-    // Two throttlers. `default` covers everything; `auth` is narrower and
-    // applies only where @StrictRateLimit() marks a route, which is how login
-    // and register get a tighter budget without a path-sniffing guard.
     ThrottlerModule.forRootAsync({
       imports: [ConfigModule.forFeature(redisConfig), RateLimitModule],
       inject: [redisConfig.KEY, RedisThrottlerStorage, Reflector],
@@ -1056,8 +974,8 @@ import { STRICT_RATE_LIMIT } from './rate-limit/strict-rate-limit.decorator.js';
         ],
       }),
     }),
-
     QueueModule,
+    DatabaseModule,
     HealthModule,
     // UsersModule arrives through AuthModule
     AuthModule,
@@ -1074,23 +992,10 @@ import { STRICT_RATE_LIMIT } from './rate-limit/strict-rate-limit.decorator.js';
       // and can take injected dependencies later without being rewritten.
       provide: APP_PIPE,
       useValue: new ValidationPipe({
-        // Strips properties with no decorator on the DTO. This is the concrete
-        // defence against mass assignment: a client posting
-        // `{ email, password, role: 'ADMIN' }` loses `role` before any service
-        // sees it.
         whitelist: true,
-
-        // Reject rather than silently strip, so a client bug surfaces as a 400
-        // instead of behaving mysteriously.
         forbidNonWhitelisted: true,
-
-        // Produce real DTO instances, so `@Type` and defaults apply.
         transform: true,
-
-        // Explicit conversion only. Implicit conversion coerces surprisingly
-        // and weakens numeric checks on input we do not control.
         transformOptions: { enableImplicitConversion: false },
-
         exceptionFactory: validationExceptionFactory,
       }),
     },
@@ -1099,13 +1004,12 @@ import { STRICT_RATE_LIMIT } from './rate-limit/strict-rate-limit.decorator.js';
       useClass: AllExceptionsFilter,
     },
     {
-      // Global, so a new route is limited by default rather than by memory.
       provide: APP_GUARD,
       useClass: ThrottlerGuard,
     },
   ],
 })
-export class AppModule {}
+export class AppModule { }
 ```
 
 ## 15. `backend/src/auth/auth.controller.ts`
@@ -1127,9 +1031,8 @@ import {
 import type { Request, Response } from 'express';
 import type { IssuedAccessToken } from './access-token.service.js';
 import { AuthService } from './auth.service.js';
-import { StrictRateLimit } from '../rate-limit/strict-rate-limit.decorator.js';
 import { CurrentUserId } from './current-user-id.decorator.js';
-
+import { StrictRateLimit } from '../rate-limit/strict-rate-limit.decorator.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
 import type { UserResponse } from './dto/user.response.js';
@@ -1142,7 +1045,7 @@ import {
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(private readonly authService: AuthService) { }
 
   @Post('register')
   @StrictRateLimit()
@@ -1200,7 +1103,7 @@ export class AuthController {
 
 ## 16. `backend/src/auth/auth.module.ts`
 
-*fajl ekzistues* — Vetëm `RefreshTokenService` shtohet te `exports`, se QueueModule e kërkon.
+*fajl ekzistues* — Vetëm `RefreshTokenService` te `exports`, se QueueModule e kërkon.
 
 ```ts
 import { Module } from '@nestjs/common';
@@ -1248,22 +1151,14 @@ import { RolesGuard } from './roles.guard.js';
     JwtAuthGuard,
     RolesGuard,
   ],
-  // RefreshTokenService is exported for the maintenance job: deleting expired
-  // tokens belongs to the service that owns the table, not to the worker.
-  exports: [
-    JwtAuthGuard,
-    RolesGuard,
-    AccessTokenService,
-    RefreshTokenService,
-    UsersModule,
-  ],
+  exports: [JwtAuthGuard, RolesGuard, AccessTokenService, UsersModule, RefreshTokenService],
 })
-export class AuthModule {}
+export class AuthModule { }
 ```
 
 ## 17. `backend/src/auth/refresh-token.service.ts`
 
-*fajl ekzistues* — Vetëm metoda `purgeExpired` në fund.
+*fajl ekzistues* — Vetëm metoda `purgeExpired`.
 
 ```ts
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -1296,7 +1191,7 @@ export class RefreshTokenService {
     private readonly dataSource: DataSource,
     @Inject(authConfig.KEY)
     private readonly auth: ConfigType<typeof authConfig>,
-  ) {}
+  ) { }
 
   async issueForNewSession(userId: string): Promise<IssuedRefreshToken> {
     return this.create(this.dataSource.manager, userId, randomUUID());
@@ -1345,22 +1240,6 @@ export class RefreshTokenService {
     });
   }
 
-  /**
-   * Rotation leaves a revoked row behind on every refresh, so this table only
-   * ever grows. Idempotent by nature: a second run deletes nothing, which is
-   * the strongest form — there is no bookkeeping to get wrong.
-   */
-  async purgeExpired(): Promise<number> {
-    const { affected } = await this.dataSource
-      .getRepository(RefreshToken)
-      .createQueryBuilder()
-      .delete()
-      .where('expires_at < now()')
-      .execute();
-
-    return affected ?? 0;
-  }
-
   async revokeFamily(presented: string): Promise<void> {
     const repository = this.dataSource.getRepository(RefreshToken);
 
@@ -1397,12 +1276,21 @@ export class RefreshTokenService {
 
     return { value, expiresAt };
   }
+
+  async purgeExpired(): Promise<number> {
+    const { affected } = await this.dataSource.getRepository(RefreshToken)
+      .createQueryBuilder().delete()
+      .where('expires_at < now()')
+      .execute()
+
+    return affected ?? 0;
+  }
 }
 ```
 
 ## 18. `backend/src/event/event.controller.ts`
 
-*fajl ekzistues* — Cache-i rri KETU, mbi response DTO-n, jo te servisi.
+*fajl ekzistues* — Cache-i rri KËTU, mbi response DTO-n, jo te servisi.
 
 ```ts
 import {
@@ -1441,13 +1329,6 @@ import {
   toEventDetailsReponse,
 } from './dto/event-details-response.dto.js';
 
-/**
- * The cache sits here, over the mapped response, and not in the service. Two
- * reasons: the response DTO is already JSON-safe (dates are ISO strings, and an
- * entity round-tripped through JSON would hand the mapper a string where it
- * expects a Date), and caching per route keeps it impossible to cache a
- * response that depends on who asked.
- */
 @Controller('events')
 export class EventController {
   constructor(
@@ -1455,14 +1336,13 @@ export class EventController {
     private readonly cacheService: CacheService,
     @Inject(redisConfig.KEY)
     private readonly config: ConfigType<typeof redisConfig>,
-  ) {}
+  ) { }
 
   @Get()
   async list(
     @Query() dto: PaginationQueryDto,
   ): Promise<Paginated<EventResponse>> {
-    // Deep pages go straight to Postgres: caching every limit/offset pair is an
-    // unbounded key space, and noeviction turns that into failed writes.
+    // Only the first page is cached: every limit/offset pair would be a new key.
     if (dto.offset !== 0 || dto.limit !== DEFAULT_PAGE_SIZE) {
       return this.loadPage(dto);
     }
@@ -1476,8 +1356,6 @@ export class EventController {
   async findOne(
     @Param('id', ParseUUIDPipe) id: string,
   ): Promise<EventDetailsResponse> {
-    // Negative caching. Without it, a loop of well-formed but unused UUIDs
-    // bypasses the cache entirely and every request reaches the database.
     if (await this.cacheService.exists(cacheKeys.eventMissing(id))) {
       throw new NotFoundException('Event not found');
     }
@@ -1507,8 +1385,6 @@ export class EventController {
       return detail;
     } catch (error) {
       if (error instanceof NotFoundException) {
-        // Short, and publishing clears it: an organizer who has just published
-        // must not find their own event invisible.
         await this.cacheService.remember(
           cacheKeys.eventMissing(id),
           this.config.cacheMissingTtlSeconds,
@@ -1577,9 +1453,9 @@ import { isForeignKeyViolation } from '../database/postgres-error.js';
 import { canReach } from '../organization/organization.service.js';
 import { EventStatus } from './events-status.js';
 import { Role } from '../users/role.js';
+import { TicketType } from '../ticket-type/ticket-type.entity.js';
 import { cacheKeys } from '../cache/cache-keys.js';
 import { CacheService } from '../cache/cache.service.js';
-import { TicketType } from '../ticket-type/ticket-type.entity.js';
 
 const EVENT_NOT_FOUND = 'Event not found';
 const ORGANIZATION_NOT_FOUND = 'Organization not found';
@@ -1593,7 +1469,7 @@ export class EventService {
     @InjectRepository(TicketType)
     private readonly ticketTypesRepo: Repository<TicketType>,
     private readonly cacheService: CacheService,
-  ) {}
+  ) { }
 
   async createForOganizer(
     dto: CreateEventDto,
@@ -1661,8 +1537,6 @@ export class EventService {
 
     const saved = await this.eventsRepo.save(event);
 
-    // After the write, never before: invalidating first leaves a window where
-    // a read repopulates the key with the old row.
     await this.cacheService.forget(
       cacheKeys.eventDetail(saved.id),
       cacheKeys.eventsFirstPage(),
@@ -1693,8 +1567,6 @@ export class EventService {
 
     const published = await this.eventsRepo.save(event);
 
-    // The negative key goes too: the event was a 404 a moment ago and an
-    // organizer must not have to wait out its TTL to see their own listing.
     await this.cacheService.forget(
       cacheKeys.eventDetail(published.id),
       cacheKeys.eventMissing(published.id),
@@ -1776,7 +1648,7 @@ function assertDateOrder(startsAt: Date, endsAt: Date): void {
 
 ## 20. `backend/src/ticket-type/ticket-type.service.ts`
 
-*fajl ekzistues* — Invalidimi i detajit te eventi, se tier-i lexohet vetëm si pjesë e tij.
+*fajl ekzistues* — Invalidimi i detajit të eventit, se tier-i lexohet vetëm si pjesë e tij.
 
 ```ts
 import {
@@ -1810,7 +1682,7 @@ export class TicketTypeService {
     private readonly eventService: EventService,
     private readonly dataSource: DataSource,
     private readonly cacheService: CacheService,
-  ) {}
+  ) { }
 
   async createForEvent(
     eventId: string,
@@ -1830,8 +1702,7 @@ export class TicketTypeService {
         }),
       );
 
-      // The tier is only ever read as part of the event detail, so that is the
-      // key that went stale.
+      // Tiers are only read inside the event detail, so that key is stale.
       await this.cacheService.forget(cacheKeys.eventDetail(event.id));
 
       return ticket;
@@ -1897,8 +1768,7 @@ export class TicketTypeService {
       }
     });
 
-    // After the commit, never inside it: a read landing between the delete and
-    // the commit would repopulate the key with the row we are replacing.
+    // After the commit: inside it, a read could re-cache the row being replaced.
     await this.cacheService.forget(cacheKeys.eventDetail(saved.eventId));
 
     return saved;
@@ -1941,14 +1811,9 @@ import type { Job } from 'bullmq';
 import { RefreshTokenService } from '../auth/refresh-token.service.js';
 import { MAINTENANCE_QUEUE, PURGE_EXPIRED_TOKENS } from './queue.constants.js';
 
-// concurrency 2, not 50: every job takes a pooled connection, and DB_POOL_MAX
-// is 10 shared with HTTP traffic. A greedy worker starves the API without
-// touching a single row it contends for.
+// Low concurrency: each job holds a pooled connection shared with HTTP traffic.
 @Processor(MAINTENANCE_QUEUE, { concurrency: 2 })
-export class MaintenanceProcessor
-  extends WorkerHost
-  implements OnModuleDestroy
-{
+export class MaintenanceProcessor extends WorkerHost implements OnModuleDestroy {
   private readonly logger = new Logger(MaintenanceProcessor.name);
 
   constructor(private readonly refreshTokenService: RefreshTokenService) {
@@ -1968,7 +1833,6 @@ export class MaintenanceProcessor
   }
 
   // Let an in-flight job finish instead of being killed mid-transaction.
-  // app.enableShutdownHooks() has been on since Phase 0, so this is reached.
   async onModuleDestroy(): Promise<void> {
     await this.worker.close();
   }
@@ -1997,9 +1861,7 @@ export class MaintenanceScheduler implements OnApplicationBootstrap {
 
   async onApplicationBootstrap(): Promise<void> {
     try {
-      // BullMQ 6 replaced `repeat` in JobsOptions with job schedulers.
-      // Upserting under a fixed id means restarting the app re-points the same
-      // schedule instead of stacking a second one beside it.
+      // Fixed id: a restart re-points the same schedule instead of adding one.
       await this.queue.upsertJobScheduler(
         'purge-expired-tokens',
         { pattern: '0 * * * *' },
@@ -2041,12 +1903,8 @@ import { MaintenanceScheduler } from './maintenance.scheduler.js';
         defaultJobOptions: {
           attempts: 3,
           backoff: { type: 'exponential', delay: 1000 },
-          // Not housekeeping: BullMQ keeps finished jobs until told not to, and
-          // under noeviction a growing history fills memory until writes start
-          // failing — the queue's own writes included.
+          // Under noeviction, an unbounded job history fills memory.
           removeOnComplete: { age: 3600, count: 100 },
-          // Failures outlive successes: a failed job is the only one worth
-          // reading afterwards.
           removeOnFail: { age: 86400 },
         },
       }),
@@ -2061,7 +1919,7 @@ export class QueueModule {}
 
 ## 25. `backend/test/create-test-app.ts`
 
-*fajl ekzistues* — Pa këtë, throttler-i global i thyen të 14 suitat e tjera.
+*fajl ekzistues* — Pa këtë, throttler-i global i thyen 14 suitat e tjera.
 
 ```ts
 import type { NestExpressApplication } from '@nestjs/platform-express';
@@ -2071,15 +1929,11 @@ import { AppModule } from '../src/app.module.js';
 import { configureApp } from '../src/app.setup.js';
 
 export interface TestAppOptions {
-  /**
-   * Leave the real Redis-backed rate limiter in place. Off by default: every
-   * other suite makes far more requests in a minute than a human would, and
-   * would throttle itself. The rate-limit suite is the one that wants it.
-   */
+  // Keep the real Redis-backed limiter. Only the rate-limit suite wants it.
   rateLimit?: boolean;
 }
 
-// Never blocks. Used so a suite's own traffic cannot trip the limiter.
+// Never blocks, so a suite's own traffic cannot trip the limiter.
 const unlimitedStorage: ThrottlerStorage = {
   increment: () =>
     Promise.resolve({
@@ -2236,8 +2090,7 @@ describe('Cache (e2e)', () => {
       expect(second.body).toEqual(first.body);
     });
 
-    // Changing the row behind the cache's back is the only honest way to prove
-    // the second request never reached Postgres.
+    // Changing the row behind the cache's back proves Postgres was not read.
     it('does not reach the database on a hit', async () => {
       await request(app.getHttpServer()).get('/api/v1/events').expect(200);
 
@@ -2271,8 +2124,6 @@ describe('Cache (e2e)', () => {
       expect(second.body.ticketTypes[0].priceCredits).toBe(25);
     });
 
-    // A key with no TTL is a bug that never surfaces: if an invalidation is
-    // ever missed, that key stays wrong forever.
     it('gives every key a TTL', async () => {
       await request(app.getHttpServer()).get('/api/v1/events').expect(200);
       await request(app.getHttpServer())
@@ -2287,7 +2138,6 @@ describe('Cache (e2e)', () => {
       ).resolves.toBeGreaterThan(0);
     });
 
-    // The key space has to stay bounded under noeviction.
     it('does not cache a deep page', async () => {
       await request(app.getHttpServer())
         .get('/api/v1/events?limit=20&offset=20')
@@ -2360,8 +2210,7 @@ describe('Cache (e2e)', () => {
       expect(detail.body.ticketTypes).toHaveLength(2);
     });
 
-    // The tier's PATCH carries the tier id; the key that went stale is the
-    // parent event's.
+    // The PATCH carries the tier id; the stale key is the parent event's.
     it('editing a tier invalidates the parent event, not the tier', async () => {
       await request(app.getHttpServer())
         .get(`/api/v1/events/${eventId}`)
@@ -2402,7 +2251,6 @@ describe('Cache (e2e)', () => {
         .expect(404);
     });
 
-    // An organizer must not find their own freshly published event invisible.
     it('publishing clears the negative key', async () => {
       const draft = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${organization}/events`)
@@ -2430,7 +2278,6 @@ describe('Cache (e2e)', () => {
         .expect(200);
     });
 
-    // A malformed id is refused before Postgres or Redis is touched.
     it('writes nothing for a malformed id', async () => {
       await request(app.getHttpServer())
         .get('/api/v1/events/not-a-uuid')
@@ -2443,7 +2290,6 @@ describe('Cache (e2e)', () => {
   });
 
   describe('stampede', () => {
-    // Fifty cold requests at once must produce one database read, not fifty.
     it('lets one caller recompute and the rest ride along', async () => {
       await redis.flushdb();
 
@@ -2462,7 +2308,6 @@ describe('Cache (e2e)', () => {
   });
 
   describe('Redis being down', () => {
-    // A cache that can break a read is not a cache.
     it('still serves both public routes', async () => {
       const broken = await createTestApp();
       const brokenRedis = broken.get<Redis>(REDIS);
@@ -2497,10 +2342,7 @@ import { createTestApp } from './create-test-app.js';
 
 const PASSWORD = 'a-long-enough-password';
 
-/**
- * The only suite that keeps the real limiter: every other one would throttle
- * itself, because a test makes more requests in a minute than a person does.
- */
+// The only suite that keeps the real limiter.
 describe('Rate limiting (e2e)', () => {
   let app: NestExpressApplication;
   let dataSource: DataSource;
@@ -2542,8 +2384,6 @@ describe('Rate limiting (e2e)', () => {
     await request(app.getHttpServer()).get('/api/v1/events').expect(429);
   }, 60000);
 
-  // Credential stuffing and account enumeration are volume attacks. Phase 1
-  // equalised the timing; this closes the other side.
   it('gives the auth routes a much tighter budget', async () => {
     for (let i = 0; i < authLimit; i += 1) {
       await request(app.getHttpServer())
@@ -2562,16 +2402,13 @@ describe('Rate limiting (e2e)', () => {
     expect(authLimit).toBeLessThan(limit);
   });
 
-  // A monitoring probe every few seconds must not consume the public budget.
   it('does not throttle the health probe', async () => {
     for (let i = 0; i < limit + 10; i += 1) {
       await request(app.getHttpServer()).get('/api/v1/health').expect(200);
     }
   }, 60000);
 
-  // Behind a proxy the real address is in a header, and a header is forgeable.
-  // trust proxy stays off until Phase 11's Nginx overwrites it, so a spoofed
-  // value must not hand anyone a fresh counter.
+  // trust proxy is off until Phase 11, so a spoofed header must not reset the counter.
   it('ignores a forged X-Forwarded-For', async () => {
     for (let i = 0; i < limit; i += 1) {
       await request(app.getHttpServer()).get('/api/v1/events').expect(200);
@@ -2583,8 +2420,6 @@ describe('Rate limiting (e2e)', () => {
       .expect(429);
   }, 60000);
 
-  // Fail open. Fail closed would guarantee a total outage of the public site
-  // from a dependency the project calls a copy that may be lost.
   it('allows requests when Redis is unreachable', async () => {
     const broken = await createTestApp({ rateLimit: true });
     const brokenRedis = broken.get<Redis>(REDIS);
@@ -2602,20 +2437,22 @@ describe('Rate limiting (e2e)', () => {
 });
 ```
 
-## Verifikimi
+## Verifikimi — i matur, jo i pritur
 
 ```bash
-docker compose up -d
-npm run typecheck && npm run lint && npm run build
-npm test            # 48
-npm run test:e2e    # 225
+docker compose up -d                  # postgres + redis, të dy healthy
+npm run typecheck                     # pastër
+npm run lint                          # 0 errors
+npm test                              # 48 / 48
+npm run test:e2e                      # 225 / 225, 18 suita, 229 s
 ```
 
 ```bash
-redis-cli config get maxmemory-policy        # noeviction
-redis-cli ttl cache:events:list              # <= 30
-redis-cli --scan --pattern 'bull:*repeat*'   # saktësisht një orar, jo më
-redis-cli --scan --pattern 'ratelimit:*'     # ratelimit:default:<ip>
+docker exec event-ticketing-redis redis-cli zrange bull:maintenance:repeat 0 -1
+#   purge-expired-tokens          ← saktësisht një, pas 18 boot-eve
+
+docker exec event-ticketing-redis redis-cli config get maxmemory-policy
+#   noeviction
 ```
 
 ```
@@ -2623,6 +2460,19 @@ GET /api/v1/health
 {"status":"ok","database":"up","cache":"up","uptimeSeconds":5}
 ```
 
-Fike Redis-in dhe godite përsëri: `status` bëhet `degraded`, `cache` bëhet
-`down`, HTTP mbetet **200**, dhe përgjigjja vjen brenda `COMMAND_TIMEOUT_MS`.
-Nëse varet, `redis.module.ts` nuk është shkruar siç është në seksionin 5.
+Në log-un e e2e-ve dalin `ERROR` nga `CacheService` dhe `RedisThrottlerStorage`
+me `Connection is closed`. Janë **të qëllimshme**: `cache.e2e-spec.ts:336` dhe
+`rate-limit.e2e-spec.ts:93` thërrasin `brokenRedis.disconnect()` dhe pastaj
+kërkojnë që kërkesa të kalojë. Ato rreshta janë prova që fail-open punon.
+
+## Ende e hapur
+
+- Cache dhe queue ndajnë një Redis me `noeviction`. Rritje e pakontrolluar e
+  cache-it bllokon `queue.add()` dhe shkrimet e rate limiter-it, dhe limiter-i
+  atëherë hap derën. Përgjigjja e prodhimit: dy instanca, cache `allkeys-lru`
+  dhe queue `noeviction`. Vendimi i shtyrë.
+- `X-Forwarded-For` dhe `trust proxy` nuk preken para Nginx-it në Fazën 11, pra
+  limiter-i çelësohet mbi adresën e socket-it.
+- `npm audit`: katër dobësi në prodhim në zinxhirin e Express 5 nën
+  `@nestjs/platform-express` (`proxy-addr` kritike, `multer`, `qs`). Asnjëra nga
+  paketat e Redis-it.
