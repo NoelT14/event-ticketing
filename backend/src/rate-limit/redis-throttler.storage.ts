@@ -31,7 +31,7 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
         blockDuration: number,
         throttlerName: string,
     ): Promise<ThrottlerRecord> {
-        const windowKey = `ratelimit:${throttlerName}:${key} `;
+        const windowKey = `ratelimit:${throttlerName}:${key}`;
 
         try {
             const [hits, ttlMs] = (await this.redis.eval(

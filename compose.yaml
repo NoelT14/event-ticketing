@@ -33,7 +33,7 @@ services:
       start_period: 10s
 
   redis:
-    image: redis:8-Alpine
+    image: redis:8-alpine
     container_name: event-ticketing-redis
     restart: unless-stopped
     command: >

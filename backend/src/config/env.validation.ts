@@ -10,9 +10,6 @@ import {
   MinLength,
   validateSync,
 } from 'class-validator';
-import { registerAs } from '@nestjs/config';
-import { requiredEnv } from './required-env.js';
-
 
 export enum NodeEnv {
   Development = 'development',
@@ -113,6 +110,18 @@ export class EnvironmentVariables {
   @Min(1)
   @Max(3600)
   CACHE_TTL_SECONDS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(3600)
+  CACHE_DETAIL_TTL_SECONDS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(3600)
+  CACHE_MISSING_TTL_SECONDS: number;
 
   @Type(() => Number)
   @IsInt()

@@ -13,7 +13,7 @@ import type { Request, Response } from 'express';
 import type { IssuedAccessToken } from './access-token.service.js';
 import { AuthService } from './auth.service.js';
 import { CurrentUserId } from './current-user-id.decorator.js';
-
+import { StrictRateLimit } from '../rate-limit/strict-rate-limit.decorator.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
 import type { UserResponse } from './dto/user.response.js';
@@ -26,15 +26,17 @@ import {
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(private readonly authService: AuthService) { }
 
   @Post('register')
+  @StrictRateLimit()
   async register(@Body() registerDto: RegisterDto): Promise<UserResponse> {
     return this.authService.register(registerDto);
   }
 
   // 200, not Nest's default 201: login creates nothing.
   @Post('login')
+  @StrictRateLimit()
   @HttpCode(HttpStatus.OK)
   async login(
     @Body() loginDto: LoginDto,

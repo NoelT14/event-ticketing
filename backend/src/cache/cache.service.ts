@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import type { Redis } from 'ioredis';
-import { redisConfig } from '../config/redis-config.js';
+import { redisConfig } from '../config/redis.config.js';
 import { REDIS } from '../redis/redis.module.js';
 
 const LOCK_MS = 5000;
@@ -34,7 +34,6 @@ export class CacheService {
     async read<T>(key: string): Promise<T | null> {
         try {
             const cached = await this.redis.get(key);
-            console.log(cached);
 
             return cached === null ? null : (JSON.parse(cached) as T)
         }
