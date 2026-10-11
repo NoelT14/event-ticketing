@@ -1,6 +1,6 @@
 import { Module, ValidationPipe } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
-import { APP_FILTER, APP_PIPE } from '@nestjs/core';
+import { ConfigModule, ConfigType } from '@nestjs/config';
+import { APP_FILTER, APP_GUARD, APP_PIPE, Reflector } from '@nestjs/core';
 import { AuthModule } from './auth/auth.module.js';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter.js';
 import { validationExceptionFactory } from './common/validation/validation-exception-factory.js';
@@ -15,13 +15,20 @@ import { EventModule } from './event/event.module.js';
 import { TicketTypeModule } from './ticket-type/ticket-type.module.js';
 import { CreditsModule } from './credits/credits.module.js';
 import { ReservationModule } from './reservation/reservation.module.js';
+import { RedisModule } from './redis/redis.module.js';
+import { CacheModule } from './cache/cache.module.js';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { redisConfig } from './config/redis-config.js';
+import { RateLimitModule } from './rate-limit/rate-limit.module.js';
+import { STRICT_RATE_LIMIT } from './rate-limit/strict-rate-limit.decorator.js';
+import { RedisThrottlerStorage } from './redis/redis-throttler.storage.js';
+
 
 @Module({
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
       cache: true,
-
       // One .env at the repository root is the single source of truth for both
       // Docker Compose and this application, so the database credentials cannot
       // drift apart. Resolved against the working directory, which is
@@ -29,8 +36,38 @@ import { ReservationModule } from './reservation/reservation.module.js';
       // its variables injected and reads no file at all.
       envFilePath: '../.env',
 
-      load: [appConfig, databaseConfig, authConfig],
+      load: [appConfig, databaseConfig, authConfig, redisConfig],
       validate: validateEnv,
+    }),
+    RedisModule,
+    CacheModule,
+    ThrottlerModule.forRootAsync({
+      imports: [ConfigModule.forFeature(redisConfig), RateLimitModule],
+      inject: [redisConfig.KEY, RedisThrottlerStorage, Reflector],
+      useFactory: (
+        config: ConfigType<typeof redisConfig>,
+        storage: RedisThrottlerStorage,
+        reflector: Reflector,
+      ) => ({
+        storage,
+        throttlers: [
+          {
+            name: 'default',
+            ttl: config.rateLimitWindowSeconds * 1000,
+            limit: config.rateLimitMax,
+          },
+          {
+            name: 'auth',
+            ttl: config.rateLimitWindowSeconds * 1000,
+            limit: config.rateLimitAuthMax,
+            skipIf: (context) =>
+              reflector.get<boolean>(
+                STRICT_RATE_LIMIT,
+                context.getHandler(),
+              ) !== true,
+          },
+        ],
+      }),
     }),
     DatabaseModule,
     HealthModule,
@@ -49,23 +86,10 @@ import { ReservationModule } from './reservation/reservation.module.js';
       // and can take injected dependencies later without being rewritten.
       provide: APP_PIPE,
       useValue: new ValidationPipe({
-        // Strips properties with no decorator on the DTO. This is the concrete
-        // defence against mass assignment: a client posting
-        // `{ email, password, role: 'ADMIN' }` loses `role` before any service
-        // sees it.
         whitelist: true,
-
-        // Reject rather than silently strip, so a client bug surfaces as a 400
-        // instead of behaving mysteriously.
         forbidNonWhitelisted: true,
-
-        // Produce real DTO instances, so `@Type` and defaults apply.
         transform: true,
-
-        // Explicit conversion only. Implicit conversion coerces surprisingly
-        // and weakens numeric checks on input we do not control.
         transformOptions: { enableImplicitConversion: false },
-
         exceptionFactory: validationExceptionFactory,
       }),
     },
@@ -73,6 +97,10 @@ import { ReservationModule } from './reservation/reservation.module.js';
       provide: APP_FILTER,
       useClass: AllExceptionsFilter,
     },
+    {
+      provide: APP_GUARD,
+      useClass: ThrottlerGuard,
+    },
   ],
 })
-export class AppModule {}
+export class AppModule { }

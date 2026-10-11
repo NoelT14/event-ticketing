@@ -10,6 +10,9 @@ import {
   MinLength,
   validateSync,
 } from 'class-validator';
+import { registerAs } from '@nestjs/config';
+import { requiredEnv } from './required-env.js';
+
 
 export enum NodeEnv {
   Development = 'development',
@@ -94,6 +97,39 @@ export class EnvironmentVariables {
   @Min(1)
   @Max(1440)
   RESERVATION_TTL_MINUTES: number;
+
+  @IsString()
+  @IsNotEmpty()
+  REDIS_HOST: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  REDIS_PORT: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(3600)
+  CACHE_TTL_SECONDS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(3600)
+  RATE_LIMIT_WINDOW_SECONDS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  RATE_LIMIT_MAX: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  RATE_LIMIT_AUTH_MAX: number;
+
 }
 
 /**
