@@ -15,13 +15,23 @@ dyfishta."*
 
 | # | Slice | Çfarë sjell | Gjendja |
 | --- | --- | --- | --- |
-| 0 | Leksioni | Koha, idempotenca, çfarë dështon | draft |
-| 1 | Puna e skadimit | Prodhuesi, worker-i, `expireIfDue` | draft |
-| 2 | Kthimi i inventarit | Rendi i bllokimeve, transaksioni | draft |
-| 3 | Rikuperimi | Skanimi mbi `(status, expires_at)` | draft |
-| 4 | Dështimet | Retries, backoff, dead-letter | draft |
-| 5 | Shkallëzimi | Konkurrenca, prioriteti, fikja e qetë | draft |
-| 6 | Email-et | Vendim, jo detyrim | draft |
+| 0 | Leksioni | Koha, idempotenca, çfarë dështon | — |
+| 1 | Puna e skadimit | Prodhuesi, worker-i, `expireIfDue` | e shkruar |
+| 2 | Kthimi i inventarit | Rendi i bllokimeve, transaksioni | e shkruar |
+| 3 | Rikuperimi | Skanimi mbi `(status, expires_at)` | e shkruar |
+| 4 | Dështimet | Retries, backoff, dead-letter | e shkruar |
+| 5 | Shkallëzimi | Konkurrenca, prioriteti, fikja e qetë | e shkruar |
+| 6 | Email-et | Vendim, jo detyrim | **shtyrë** |
+
+**Gjendja:** kodi i slice-ve 1–5 është në pemën e punës, i pa-commit-uar.
+`typecheck`, `lint` dhe 48 testet e njësisë jeshile; suita e re e2e
+(`test/reservation-expiry.e2e-spec.ts`, 17 teste) pret Docker-in.
+
+Fajlat: `src/reservation/reservation-queue.ts`,
+`reservation-expiry.processor.ts`, `reservation-expiry.scheduler.ts`,
+plus `expireIfDue` / `sweepExpired` / `scheduleExpiry` te
+`reservation.service.ts`, radha te `reservation.module.ts`, dhe opsioni
+`sweep` te `test/create-test-app.ts`.
 
 ---
 
@@ -323,18 +333,27 @@ export class ReservationExpiryProcessor
     super();
   }
 
-  async process(job: Job<ExpireReservationJob>): Promise<{ expired: boolean }> {
-    const expired = await this.reservationService.expireIfDue(
-      job.data.reservationId,
-    );
-
-    // Not an error: the reservation was confirmed, cancelled, or already
-    // expired by the sweep. Logged at debug because it is the common case.
-    if (!expired) {
-      this.logger.debug(`Nothing to expire for ${job.data.reservationId}`);
+  // Returns how many reservations this run released, for either job kind: the
+  // sweep returns its count, a single expiry returns 1 or 0. One number beats
+  // two result shapes.
+  async process(job: Job<Partial<ExpireReservationJob>>): Promise<number> {
+    if (job.name === SWEEP_EXPIRED) {
+      return this.reservationService.sweepExpired();
     }
 
-    return { expired };
+    if (job.name === EXPIRE_RESERVATION) {
+      const { reservationId } = job.data;
+
+      if (reservationId === undefined) {
+        throw new Error(`${EXPIRE_RESERVATION} job carries no reservationId`);
+      }
+
+      // false is the normal case, not a failure: confirmed, cancelled, or the
+      // sweep got there first. Throwing would retry work already done.
+      return (await this.reservationService.expireIfDue(reservationId)) ? 1 : 0;
+    }
+
+    throw new Error(`Unknown job ${job.name}`);
   }
 
   // Let an in-flight job finish instead of dying mid-transaction.
@@ -487,18 +506,27 @@ nuk duhet të bllokojë lirimin e të tjerëve.
 ## 4. Puna e përsëritur
 
 ```ts
-await this.expiryQueue.add(
+// Fixed id, so a restart re-points the same schedule instead of stacking a
+// second one beside it. BullMQ 6 removed `repeat` from JobsOptions.
+await this.queue.upsertJobScheduler(
   SWEEP_EXPIRED,
-  {},
-  {
-    repeat: { pattern: '* * * * *' },   // every minute
-    jobId: 'sweep-expired',
-  },
+  { pattern: '* * * * *' },
+  { name: SWEEP_EXPIRED, data: {}, opts: { priority: SWEEP_PRIORITY } },
 );
 ```
 
 Një herë në minutë. Nëse nuk ka çfarë të bëjë, është një query e indeksuar që
 kthen zero rreshta — e lirë.
+
+**Shënim i zbatimit:** drafti i kësaj faze kishte
+`repeat: { pattern: ... }` me `jobId`. Ajo formë është pikërisht gabimi që
+Faza 5 pagoi për ta mësuar: BullMQ 6 e hoqi `repeat` nga `JobsOptions`, dhe një
+`jobId` që ndryshon stakon një orar të re në çdo rinisje.
+
+**Dhe skanimi nuk regjistrohet në teste.** `createTestApp` fitoi opsionin
+`sweep`, i fikur si parazgjedhje: një cron që ndryshon rezervime në mes të
+testit i kthen të gjitha pohimet në garë. Suitat që duan skanim e thërrasin
+`sweepExpired` vetë. I njëjti precedent si `rateLimit` i Fazës 5.
 
 ## 5. Teste
 
