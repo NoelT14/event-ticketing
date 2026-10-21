@@ -16,16 +16,19 @@ dyfishta."*
 | # | Slice | Çfarë sjell | Gjendja |
 | --- | --- | --- | --- |
 | 0 | Leksioni | Koha, idempotenca, çfarë dështon | — |
-| 1 | Puna e skadimit | Prodhuesi, worker-i, `expireIfDue` | e shkruar |
-| 2 | Kthimi i inventarit | Rendi i bllokimeve, transaksioni | e shkruar |
-| 3 | Rikuperimi | Skanimi mbi `(status, expires_at)` | e shkruar |
-| 4 | Dështimet | Retries, backoff, dead-letter | e shkruar |
-| 5 | Shkallëzimi | Konkurrenca, prioriteti, fikja e qetë | e shkruar |
-| 6 | Email-et | Vendim, jo detyrim | **shtyrë** |
+| 1 | Puna e skadimit | Prodhuesi, worker-i, `expireIfDue` | e verifikuar |
+| 2 | Kthimi i inventarit | Rendi i bllokimeve, transaksioni | e verifikuar, një test mungon |
+| 3 | Rikuperimi | Skanimi mbi `(status, expires_at)` | e verifikuar, një bug i hapur |
+| 4 | Dështimet | Retries, backoff, dead-letter | konfigurimi gati, **testet në rishikim** |
+| 5 | Shkallëzimi | Konkurrenca, prioriteti, fikja e qetë | konfigurimi gati, **testet në rishikim** |
+| 6 | Email-et | Vendim, jo detyrim | **pret vendimin tënd** |
 
-**Gjendja:** kodi i slice-ve 1–5 është në pemën e punës, i pa-commit-uar.
-`typecheck`, `lint` dhe 48 testet e njësisë jeshile; suita e re e2e
-(`test/reservation-expiry.e2e-spec.ts`, 17 teste) pret Docker-in.
+**Gjendja (2026-10-21):** kodi i slice-ve 1 deri në 5 është në pemën e punës, i
+pa-commit-uar. Suita e plotë e2e jeshile: 243 / 243 në 19 fajla, përfshirë 18
+testet e `test/reservation-expiry.e2e-spec.ts`. Ekzekutimi i parë i saj gjeti
+një bug që prishte çdo `POST /reservations`, tani i rregulluar. Gjetjet dhe kodi
+i propozuar për çfarë mungon janë te **Rishikimi i 2026-10-21**, para
+seksionit të verifikimit.
 
 Fajlat: `src/reservation/reservation-queue.ts`,
 `reservation-expiry.processor.ts`, `reservation-expiry.scheduler.ts`,
@@ -571,7 +574,7 @@ përkohshme — mjaft për një rinisje baze, pak për një defekt të vërtetë
 | --- | --- |
 | Lidhja me bazën ra | **Po** — e përkohshme |
 | Pool-i ishte plot | **Po** |
-| Deadlock (`40P01`) | **Po** — `withRetry` i Fazës 4 e mbulon brenda |
+| Deadlock (`40P01`) | **Po**, nga riprovimet e BullMQ. `expireIfDue` nuk përdor `withRetry`, dhe rendi i bllokimeve e bën ciklin të pamundur sot (Rishikimi, gjetja 3) |
 | `affected = 0` | **Jo** — nuk është dështim fare |
 | Rezervimi nuk ekziston | **Jo** — kthe `false`, mos hidh |
 | Kufizim i shkelur | **Jo** — bug, jo garë |
@@ -714,18 +717,575 @@ shembulli që spec-u vetë e quan kryesor.
 
 ---
 
+# Rishikimi i 2026-10-21
+
+Kodi i slice-ve 1 deri në 5 u ekzekutua për herë të parë kundër Postgres-it dhe
+Redis-it të vërtetë. Ky seksion mban çfarë doli, dhe kodin e propozuar për çfarë
+mungon. **Asnjë nga blloqet më poshtë nuk është ende në `src/` apo `test/`:**
+presin miratimin tënd.
+
+## Çfarë u gjet dhe u rregullua tashmë
+
+**BullMQ e refuzonte `jobId`-në.** Ekzekutimi i parë i
+`test/reservation-expiry.e2e-spec.ts`: 15 nga 18 ranë, të gjitha te
+`POST /reservations` me 500 dhe `Error: Custom Id cannot contain :`. BullMQ 6
+(`Job.validateOptions`) e lejon `:` në një id të vetin vetëm në formën e vjetër
+me tri pjesë të punëve të përsëritura, sepse `:` ndan segmentet e çelësave në
+Redis. `expire:<id>` u bë `expire-<id>`, te shërbimi dhe te testi. Pas kësaj:
+18 / 18.
+
+Asnjë nga `typecheck`, `lint`, testet e njësisë apo `build` nuk mund ta kapte:
+gabimi lind vetëm kur `queue.add` flet me një Redis të vërtetë. Dhe nuk ishte
+gabim testi: në prodhim **çdo** rezervim do të kthente 500.
+
+**Dy rregullime të vogla:** gabimi i shtypit `reservationI` te procesori, dhe
+`prettier --write` vetëm mbi fajlat e Fazës 6. `npm run format` do të prekte 24
+fajla, shumica jashtë kësaj faze, ndaj nuk u ekzekutua.
+
+## Gjetja 1: `queue.add` pas commit-it, kur dështon ose ngec
+
+`scheduleExpiry` thirret pas commit-it, me qëllim (seksioni 5 i leksionit). Por
+kur hedh gabim, rezervimi tashmë ekziston dhe mban inventarin, ndërsa klienti
+merr 500. Një klient që riprovon mban tani dy tufa biletash. Bug-u i `jobId`-së
+e bëri këtë të dukshëm në çdo kërkesë.
+
+Dhe kur Redis-i ka rënë, `queue.add` nuk hedh gabim fare: **ngec**. Matur: me
+`{ host, port }`, forma që përdor `QueueModule`, mbi një port ku nuk dëgjon
+askush, `queue.add` ishte ende `pending` pas 10 000 ms. Lidhja e prodhuesit nuk
+është bllokuese, ndaj BullMQ nuk ia vendos `maxRetriesPerRequest: null`; merr
+parazgjedhjet e ioredis, me offline queue të hapur dhe 20 riprovime për komandë.
+Ky është mësimi i Fazës 5, *fail-open pa timeout është ngecje*, këtë herë mbi
+rrugën e blerjes.
+
+Propozimi: kufizo pritjen, dhe mos e dështo kërkesën.
+
+```ts
+const QUEUE_ADD_TIMEOUT_MS = 1000;
+
+// createForCaller, pas transaksionit:
+try {
+  await this.scheduleExpiry(reservation);
+} catch (error: unknown) {
+  // Already committed: a 500 here invites a retry that holds a second batch.
+  this.logger.error(
+    `Expiry job not queued for reservation ${reservation.id}; the sweep will release it`,
+    error instanceof Error ? error.stack : String(error),
+  );
+}
+
+return reservation;
+```
+
+```ts
+private async scheduleExpiry(reservation: Reservation): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+
+  // ioredis holds commands while Redis is down, so add() alone never settles.
+  const timedOut = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`queue.add timed out after ${QUEUE_ADD_TIMEOUT_MS} ms`)),
+      QUEUE_ADD_TIMEOUT_MS,
+    );
+  });
+
+  try {
+    await Promise.race([
+      this.expiryQueue.add(
+        EXPIRE_RESERVATION,
+        { reservationId: reservation.id },
+        {
+          jobId: `expire-${reservation.id}`,
+          delay: Math.max(0, reservation.expiresAt.getTime() - Date.now()),
+          priority: EXPIRY_PRIORITY,
+        },
+      ),
+      timedOut,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+```
+
+Plus `Logger` te importet nga `@nestjs/common` dhe
+`private readonly logger = new Logger(ReservationService.name);`.
+
+**Pse është e sigurt:** seksioni 5 e ka pranuar tashmë që një punë mund të
+humbasë, dhe skanimi i slice-it 3 e pajton. Një `queue.add` i dështuar është
+pikërisht ai rast. `Promise.race` i bashkëngjit trajtues edhe `add()`-it, ndaj
+një refuzim i vonuar nuk bëhet *unhandled rejection*.
+
+**Pse jo një lidhje me `enableOfflineQueue: false`:** `@nestjs/bullmq` ia jep
+`connection`-in e radhës edhe worker-it (`bull.explorer.js`), dhe BullMQ
+këshillon kundër `enableOfflineQueue: false` te worker-at. Do të duheshin dy
+lidhje, dhe `@Processor` nuk e lexon dot konfigurimin. Më shumë pjesë për të
+njëjtin rezultat.
+
+**Kostoja e pranuar:** gjatë një ndërprerjeje, çdo kërkesë lë një komandë në
+offline queue derisa të mbarojnë riprovimet. Nëse Redis-i kthehet ndërkohë,
+puna shtohet me vonesë, dhe kjo është e padëmshme: `expireIfDue` e pyet bazën.
+
+**Vendim për ty:** krijimi i rezervimit vazhdon kur Redis-i ka rënë
+(fail-open), njësoj si cache-i dhe limiter-i i Fazës 5. Rekomandimi im: po.
+
+## Gjetja 2: një rresht i helmuar e ngrin skanimin
+
+Komenti i slice-it 3 premton: *një transaksion për rresht, që një rresht
+problematik të mos bllokojë lirimin e të tjerëve.* Kodi nuk e mban premtimin.
+Një gabim nga `expireIfDue` del nga cikli `for` dhe ndal gjithë tufën. Meqë
+skanimi rendit sipas `expires_at ASC`, i njëjti rresht del i pari në çdo cikël:
+skanimi ngec përgjithmonë, dhe pikërisht rezervimet pa punë, ato që vetëm
+skanimi i liron, mbeten të ngrira.
+
+Një rresht helmohet kur `increment`-i shkel
+`CHECK (quantity_available <= quantity_total)`. Trafiku nuk e bën dot këtë
+(slice 2, seksioni 1: nëse bie, është bug), por skanimi ekziston pikërisht për
+ditën kur diçka është gabim.
+
+```ts
+for (const reservation of due) {
+  try {
+    if (await this.expireIfDue(reservation.id)) {
+      expired += 1;
+    }
+  } catch (error: unknown) {
+    // One bad row must not stop the batch; the next sweep retries it.
+    this.logger.error(
+      `Could not expire reservation ${reservation.id}`,
+      error instanceof Error ? error.stack : String(error),
+    );
+  }
+}
+```
+
+**Kostoja:** kur baza bie, çdo rresht logon një gabim dhe puna e skanimit
+përfundon "me sukses", pa riprovim nga BullMQ. Pranohet, sepse skanimi tjetër
+vjen pas një minute. Dhe nëse 100 rreshta janë të helmuar, ata e mbushin
+tufën; kjo duket në log si bug, që është ajo që është.
+
+## Gjetja 3: `withRetry` te tabela e slice-it 4
+
+Tabela thoshte që një deadlock mbulohet *brenda* nga `withRetry`. `expireIfDue`
+nuk e përdor. Tabela u korrigjua; rekomandimi është të mos mbështillet.
+
+Arsyeja është rendi i bllokimeve. `expireIfDue` dhe `cancelForCaller` marrin
+`reservations` pastaj `ticket_types`. `confirmForCaller` merr `reservations`
+pastaj `users`. `createForCaller` merr `ticket_types` dhe vetëm fut një rresht
+të ri te `reservations`, pa pritur asnjë rresht ekzistues. Asnjë transaksion nuk
+mban `ticket_types` duke pritur një rezervim ekzistues, ndaj cikli nuk formohet.
+Nëse ndodh prapë, e mbulojnë riprovimet e BullMQ dhe skanimi i radhës.
+
+## Gjetja 4: një orar skanimi i lënë nga `start:dev` hyn në teste
+
+`upsertJobScheduler` e shkruan orarin në Redis, dhe testet ndajnë të njëjtin
+Redis me `npm run start:dev`. Opsioni `sweep: false` vetëm ndalon app-in e
+testit ta regjistrojë; një orar që la serveri i zhvillimit vazhdon të prodhojë
+një skanim çdo minutë, dhe worker-i i testit e merr. Testet e skanimit pohojnë
+numra të saktë, ndaj një skanim që bie mes `backdate()` dhe pohimit i prish.
+
+Matur: `drain(true)` në `beforeEach` **nuk** e ndal. Mbi një radhë prove me
+`every: 500`, pas `drain(true)` u ekzekutuan 7 punë në 3 sekonda, dhe orari
+mbeti. Sot nuk ka ndodhur ende: `bull:reservations:*` ishte bosh para
+ekzekutimit. Do të ndodhë pas `start:dev`-it të parë me këtë kod.
+
+```ts
+beforeAll(async () => {
+  await boot();
+  // sweep: false stops this app registering one; it cannot stop a dev boot's.
+  await queue.removeJobScheduler(SWEEP_EXPIRED);
+});
+```
+
+Serveri i zhvillimit e rishkruan orarin në boot-in e radhës. Dhe një rregull që
+vlen që tani: mos e mbaj `start:dev` ndezur gjatë `test:e2e`, sepse worker-i i
+tij merr punët e testeve.
+
+## Testet që mungojnë
+
+Të gjitha shkojnë brenda `describe('Reservation expiry (e2e)')` te
+`test/reservation-expiry.e2e-spec.ts`, që të përdorin të njëjtat ndihmëse.
+
+### Ndryshimet te ndihmëset
+
+```ts
+import {
+  EXPIRE_RESERVATION,
+  EXPIRY_PRIORITY,
+  RESERVATION_QUEUE,
+  SWEEP_EXPIRED,
+  SWEEP_PRIORITY,
+} from '../src/reservation/reservation-queue.js';
+
+// reserve merr një tier opsional, për testet që duan një tier të helmuar.
+async function reserve(quantity: number, ticketTypeId = tier): Promise<string> {
+  const response = await request(app.getHttpServer())
+    .post('/api/v1/reservations')
+    .set('Authorization', `Bearer ${buyer.token}`)
+    .send({ ticketTypeId, quantity })
+    .expect(201);
+
+  return response.body.id;
+}
+
+// Runs the job POST /reservations queued now, instead of after the TTL.
+async function promoteExpiry(id: string): Promise<void> {
+  const job = await queue.getJob(`expire-${id}`);
+
+  if (job === undefined) {
+    throw new Error(`No expiry job for ${id}`);
+  }
+
+  await job.promote();
+}
+
+async function jobStateOf(id: string): Promise<string> {
+  return queue.getJobState(`expire-${id}`);
+}
+
+// Ceiling down to what is left, so returning any ticket trips the CHECK.
+async function poison(tierId: string): Promise<void> {
+  await dataSource.query(
+    'UPDATE ticket_types SET quantity_total = quantity_available WHERE id = $1',
+    [tierId],
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Its own function so the shutdown test can boot a fresh app.
+async function boot(): Promise<void> {
+  app = await createTestApp();
+  dataSource = app.get(DataSource);
+  reservations = app.get(ReservationService);
+  queue = app.get<Queue>(getQueueToken(RESERVATION_QUEUE));
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+```
+
+`beforeAll` bëhet ai i gjetjes 4.
+
+### Slice 2: inventari i liruar shitet prapë
+
+Te `describe('inventory returned')`:
+
+```ts
+it('can be sold again once released', async () => {
+  const small = await publishedTier(10);
+  const id = await reserve(10, small);
+
+  await request(app.getHttpServer())
+    .post('/api/v1/reservations')
+    .set('Authorization', `Bearer ${buyer.token}`)
+    .send({ ticketTypeId: small, quantity: 1 })
+    .expect(409);
+
+  await backdate(id);
+  expect(await reservations.expireIfDue(id)).toBe(true);
+
+  await reserve(10, small);
+  expect(await availableOf(small)).toBe(0);
+});
+```
+
+### Slice 3: gjetja 2
+
+Te `describe('sweepExpired')`. Bie kundër kodit të sotëm, sepse
+`sweepExpired` refuzon me `23514`.
+
+```ts
+it('releases the rest of the batch when one row fails', async () => {
+  const poisoned = await publishedTier(100);
+  const bad = await reserve(5, poisoned);
+  const good = await reserve(3);
+
+  await backdate(good);
+  // Older than `good`, so the sweep meets it first.
+  await dataSource.query(
+    "UPDATE reservations SET expires_at = now() - interval '2 minutes' WHERE id = $1",
+    [bad],
+  );
+  await poison(poisoned);
+
+  expect(await reservations.sweepExpired()).toBe(1);
+  expect(await statusOf(good)).toBe('EXPIRED');
+  expect(await statusOf(bad)).toBe('PENDING');
+});
+```
+
+### Gjetja 1
+
+Te `describe('the queued job')`. Të dy bien kundër kodit të sotëm: i pari me
+500, i dyti me timeout, sepse kërkesa pret përgjithmonë.
+
+```ts
+it('still creates the reservation when the job cannot be queued', async () => {
+  vi.spyOn(queue, 'add').mockRejectedValue(new Error('Connection is closed.'));
+
+  const id = await reserve(2);
+
+  expect(await statusOf(id)).toBe('PENDING');
+  expect(await queue.getJob(`expire-${id}`)).toBeUndefined();
+});
+
+it('does not wait on a queue.add that never settles', async () => {
+  vi.spyOn(queue, 'add').mockReturnValue(new Promise<never>(() => undefined));
+
+  const started = Date.now();
+  const id = await reserve(2);
+
+  expect(Date.now() - started).toBeLessThan(3000);
+  expect(await statusOf(id)).toBe('PENDING');
+});
+```
+
+### Slice 4: dështimet
+
+`vi.spyOn` mbi `reservations` punon sepse procesori mban të njëjtën instancë të
+`ReservationService`. Testi i dytë përdor konfigurimin e vërtetë, jo një
+`attempts` të ulur për test: ai është gjëja që provohet.
+
+```ts
+describe('failed jobs', () => {
+  it('retries a transient failure and then succeeds', async () => {
+    const id = await reserve(4);
+
+    await backdate(id);
+
+    const expire = vi
+      .spyOn(reservations, 'expireIfDue')
+      .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'));
+
+    await promoteExpiry(id);
+
+    expect(
+      await waitUntil(async () => (await jobStateOf(id)) === 'completed'),
+    ).toBe(true);
+    expect(expire).toHaveBeenCalledTimes(2);
+    expect(await statusOf(id)).toBe('EXPIRED');
+    expect(await availableOf(tier)).toBe(100);
+  });
+
+  // Real defaults, so about 15 s: 1 + 2 + 4 + 8 seconds between five attempts.
+  it('backs off, gives up after five attempts, and leaves the rest to the sweep', async () => {
+    const id = await reserve(4);
+
+    await backdate(id);
+
+    const calledAt: number[] = [];
+
+    vi.spyOn(reservations, 'expireIfDue').mockImplementation(() => {
+      calledAt.push(Date.now());
+
+      return Promise.reject(new Error('Connection terminated unexpectedly'));
+    });
+
+    await promoteExpiry(id);
+
+    expect(
+      await waitUntil(async () => (await jobStateOf(id)) === 'failed', 25000),
+    ).toBe(true);
+    expect(calledAt).toHaveLength(5);
+
+    const gaps = calledAt.slice(1).map((at, index) => at - calledAt[index]);
+
+    expect(gaps[0]).toBeGreaterThanOrEqual(900);
+
+    for (let index = 1; index < gaps.length; index += 1) {
+      expect(gaps[index]).toBeGreaterThan(gaps[index - 1]);
+    }
+
+    // The failed set is for reading; recovery never asks Redis.
+    vi.restoreAllMocks();
+    expect(await reservations.sweepExpired()).toBe(1);
+    expect(await statusOf(id)).toBe('EXPIRED');
+  }, 30000);
+
+  it('completes rather than fails when there is nothing to expire', async () => {
+    const id = await reserve(4);
+
+    await promoteExpiry(id);
+
+    expect(
+      await waitUntil(async () => (await jobStateOf(id)) === 'completed'),
+    ).toBe(true);
+    expect((await queue.getJob(`expire-${id}`))?.returnvalue).toBe(0);
+    expect(await statusOf(id)).toBe('PENDING');
+  });
+});
+```
+
+### Slice 5: shkallëzimi
+
+Testi i prioritetit përdor `addBulk`, që i shton të gjashtat në një `MULTI`:
+worker-i i sheh të dy llojet njëkohësisht në radhë. Pa të, secila punë do të
+ekzekutohej sapo të mbërrinte dhe rendi nuk do të provonte asgjë.
+`worker.pause()` u shmang me qëllim: worker-i mund të jetë duke pritur në
+`bzpopmin` kur thirret, dhe testi do të bëhej i paqëndrueshëm.
+
+Testi i fikjes mbyll app-in e suitës në mes të punës dhe ngre një të ri për ta
+lexuar rezultatin, ndaj nuk ka kurrë dy worker-a që garojnë për të njëjtën punë.
+
+```ts
+describe('scaling', () => {
+  it('never runs more than five jobs at once', async () => {
+    let inFlight = 0;
+    let peak = 0;
+    let finished = 0;
+
+    vi.spyOn(reservations, 'expireIfDue').mockImplementation(async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await sleep(200);
+      inFlight -= 1;
+      finished += 1;
+
+      return false;
+    });
+
+    await queue.addBulk(
+      Array.from({ length: 12 }, () => ({
+        name: EXPIRE_RESERVATION,
+        data: { reservationId: UNKNOWN_ID },
+      })),
+    );
+
+    expect(await waitUntil(() => Promise.resolve(finished === 12))).toBe(true);
+    // Five, not twelve: the limit is reached and held.
+    expect(peak).toBe(5);
+  });
+
+  it('runs a single expiry before a waiting sweep', async () => {
+    const order: string[] = [];
+
+    vi.spyOn(reservations, 'sweepExpired').mockImplementation(() => {
+      order.push('sweep');
+
+      return Promise.resolve(0);
+    });
+    vi.spyOn(reservations, 'expireIfDue').mockImplementation(() => {
+      order.push('expire');
+
+      return Promise.resolve(false);
+    });
+
+    await queue.addBulk([
+      ...Array.from({ length: 3 }, () => ({
+        name: SWEEP_EXPIRED,
+        data: {},
+        opts: { priority: SWEEP_PRIORITY },
+      })),
+      ...Array.from({ length: 3 }, () => ({
+        name: EXPIRE_RESERVATION,
+        data: { reservationId: UNKNOWN_ID },
+        opts: { priority: EXPIRY_PRIORITY },
+      })),
+    ]);
+
+    expect(await waitUntil(() => Promise.resolve(order.length === 6))).toBe(true);
+    expect(order).toEqual(['expire', 'expire', 'expire', 'sweep', 'sweep', 'sweep']);
+  });
+
+  it('lets the job in flight finish when the app closes', async () => {
+    const id = await reserve(4);
+
+    await backdate(id);
+
+    const expireIfDue = reservations.expireIfDue.bind(reservations);
+    let started = false;
+
+    vi.spyOn(reservations, 'expireIfDue').mockImplementation(
+      async (reservationId) => {
+        started = true;
+        await sleep(500);
+
+        return expireIfDue(reservationId);
+      },
+    );
+
+    await promoteExpiry(id);
+    expect(await waitUntil(() => Promise.resolve(started))).toBe(true);
+
+    await app.close();
+    await boot();
+
+    expect(await statusOf(id)).toBe('EXPIRED');
+    expect(await availableOf(tier)).toBe(100);
+  });
+
+  // A failure after the status UPDATE must take the UPDATE with it.
+  it('leaves no half-expired reservation when the release fails', async () => {
+    const poisoned = await publishedTier(100);
+    const id = await reserve(5, poisoned);
+
+    await backdate(id);
+    await poison(poisoned);
+
+    const failure = await reservations.expireIfDue(id).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(errorCode(failure)).toBe('23514');
+    expect(await statusOf(id)).toBe('PENDING');
+    expect(await availableOf(poisoned)).toBe(95);
+  });
+});
+```
+
+Testi i fundit nuk e vret procesin vërtet. Provon kufirin e transaksionit:
+nëse kthimi i inventarit dështon, edhe `status = 'EXPIRED'` zhbëhet. Një proces i
+vrarë është i njëjti rast për Postgres-in, sepse një lidhje e humbur bën
+rollback.
+
+## Një pyetje e hapur që e zgjidh vetëm testi i fikjes
+
+`@nestjs/bullmq` i mbyll worker-at vetë, te `onApplicationShutdown`
+(`bull.explorer.js`), dhe TypeORM e shkatërron `DataSource`-in në të njëjtën
+fazë. Nëse `onModuleDestroy` ynë ka rëndësi varet nga rendi i atyre të dyjave.
+Pra testi duhet provuar duke hequr `onModuleDestroy` nga procesori. Nëse bie, ai
+rresht e justifikon veten. Nëse kalon, rreshti është i tepërt dhe pohimi i
+slice-it 5 (*pa `worker.close()` ai test dështon*) është i gabuar, dhe duhet
+korrigjuar.
+
+## Pas miratimit
+
+1. Shkruaj blloqet në `src/` dhe `test/`; `typecheck`, `lint`, unit, e2e.
+2. Provo secilin test kundër kodit të prishur: hiq `try/catch`-in e skanimit,
+   hiq kufirin e `queue.add`, hiq `onModuleDestroy`, ngri `concurrency` në 50,
+   ndërro dy prioritetet. Secili duhet të bjerë, dhe mesazhi i dështimit shkruhet
+   këtu.
+3. Vendos për slice-in 6.
+4. Shkurto blloqet e kodit nga ky dokument, përditëso `CLAUDE.md`, commit.
+
+---
+
 # Verifikimi i fazës
 
-1. `typecheck`, `typecheck:db`, `lint`, `build` të pastra.
-2. Suite-t unit dhe e2e jeshile.
+1. `typecheck`, `typecheck:db`, `lint`, `build` të pastra. **U krye
+   2026-10-21.**
+2. Suite-t unit dhe e2e jeshile. **48 / 48 njësi, 243 / 243 e2e në 19 fajla,
+   215 s.** Për testet e reja të rishikimit, pas miratimit.
 3. **Testi që ka më shumë rëndësi:** fshi punën nga Redis-i me dorë dhe
-   konfirmo që rezervimi skadon gjithsesi nga skanimi.
+   konfirmo që rezervimi skadon gjithsesi nga skanimi. **U krye:**
+   `releases a due reservation whose job was lost` e fshin punën me
+   `drain(true)`, pohon që nuk ekziston, dhe skanimi e skadon.
 4. `EXPLAIN` mbi query-n e skanimit, me të dhëna të mbjella, që konfirmon
-   `reservations_status_expires_at_index`.
-5. Rinis Redis-in me punë të vonuara në radhë dhe konfirmo që mbijetojnë — kjo
-   justifikon `appendonly yes` të Fazës 5.
+   `reservations_status_expires_at_index`. **U krye**, me 3000 rreshta të
+   mbjella dhe `ANALYZE`.
+5. Rinis Redis-in me punë të vonuara në radhë dhe konfirmo që mbijetojnë, sepse
+   kjo justifikon `appendonly yes` të Fazës 5. **U krye:** një punë e vonuar në
+   një radhë prove ishte ende `delayed` pas `docker compose restart redis`.
+   Kujdes për leximin: para rinisjes u bë `BGREWRITEAOF`, dhe `restart` e ndal
+   Redis-in pastër me SIGTERM, që e shkruan AOF-in. Një vrasje e fortë me
+   `appendfsync everysec` mund të humbasë deri në një sekondë shkrimesh.
 6. Ekzekuto `expireIfDue` njëzet herë njëkohësisht mbi të njëjtin rezervim dhe
-   konfirmo saktësisht një `true`.
+   konfirmo saktësisht një `true`. **U krye:**
+   `under twenty concurrent runs, exactly one wins`.
 
 # Çfarë mbetet për Fazën 7
 

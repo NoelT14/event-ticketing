@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, Repository, LessThanOrEqual } from 'typeorm';
 import { appConfig } from '../config/app.config.js';
 import { EventStatus } from '../event/events-status.js';
 import { Payment } from '../payment/payment.entity.js';
@@ -15,6 +15,13 @@ import { User } from '../users/user.entity.js';
 import type { CreateReservationDto } from './dto/reservation.dto.js';
 import { Reservation } from './reservation.entity.js';
 import { ReservationStatus } from './reservation-status.js';
+import {
+  EXPIRE_RESERVATION,
+  EXPIRY_PRIORITY,
+  RESERVATION_QUEUE,
+} from './reservation-queue.js';
+import { InjectQueue } from '@nestjs/bullmq';
+import type { Queue } from 'bullmq';
 
 const RESERVATION_NOT_FOUND = 'Reservation not found';
 const TICKET_TYPE_NOT_FOUND = 'Ticket type not found';
@@ -27,13 +34,15 @@ export class ReservationService {
     private readonly dataSource: DataSource,
     @Inject(appConfig.KEY)
     private readonly appConfiguration: ConfigType<typeof appConfig>,
+    @InjectQueue(RESERVATION_QUEUE)
+    private readonly expiryQueue: Queue,
   ) {}
 
   async createForCaller(
     userId: string,
     dto: CreateReservationDto,
   ): Promise<Reservation> {
-    return this.dataSource.transaction(async (manager) => {
+    const reservation = await this.dataSource.transaction(async (manager) => {
       const ticketType = await manager.findOne(TicketType, {
         where: {
           id: dto.ticketTypeId,
@@ -73,6 +82,10 @@ export class ReservationService {
         }),
       );
     });
+
+    await this.scheduleExpiry(reservation);
+
+    return reservation;
   }
 
   async listForCaller(
@@ -174,5 +187,77 @@ export class ReservationService {
 
       return { reservation: await manager.save(reservation), payment };
     });
+  }
+
+  private async scheduleExpiry(reservation: Reservation): Promise<void> {
+    await this.expiryQueue.add(
+      EXPIRE_RESERVATION,
+      { reservationId: reservation.id },
+      {
+        jobId: `expire-${reservation.id}`,
+        delay: Math.max(0, reservation.expiresAt.getTime() - Date.now()),
+        priority: EXPIRY_PRIORITY,
+      },
+    );
+  }
+
+  async expireIfDue(id: string): Promise<boolean> {
+    return this.dataSource.transaction(async (manager) => {
+      const { affected } = await manager
+        .createQueryBuilder()
+        .update(Reservation)
+        .set({ status: ReservationStatus.Expired })
+        .where('id = :id')
+        .andWhere('status = :pending')
+        .andWhere('expires_at <= now()')
+        .setParameters({
+          id,
+          pending: ReservationStatus.Pending,
+        })
+        .execute();
+
+      if (affected !== 1) {
+        return false;
+      }
+
+      const reservation = await manager.findOneByOrFail(Reservation, {
+        id,
+      });
+
+      await manager.increment(
+        TicketType,
+        { id: reservation.ticketTypeId },
+        'quantityAvailable',
+        reservation.quantity,
+      );
+
+      return true;
+    });
+  }
+
+  async sweepExpired(limit = 100): Promise<number> {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new RangeError('limit must be a positive integer');
+    }
+
+    const due = await this.reservationsRepo.find({
+      where: {
+        status: ReservationStatus.Pending,
+        expiresAt: LessThanOrEqual(new Date()),
+      },
+      select: { id: true },
+      order: { expiresAt: 'ASC', id: 'ASC' },
+      take: limit,
+    });
+
+    let expired = 0;
+
+    for (const reservation of due) {
+      if (await this.expireIfDue(reservation.id)) {
+        expired += 1;
+      }
+    }
+
+    return expired;
   }
 }

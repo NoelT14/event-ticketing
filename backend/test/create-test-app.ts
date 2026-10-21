@@ -3,10 +3,12 @@ import { Test } from '@nestjs/testing';
 import { ThrottlerStorage } from '@nestjs/throttler';
 import { AppModule } from '../src/app.module.js';
 import { configureApp } from '../src/app.setup.js';
+import { ReservationExpiryScheduler } from '../src/reservation/reservation-expiry.scheduler.js';
 
 export interface TestAppOptions {
   // Keep the real Redis-backed limiter. Only the rate-limit suite wants it.
   rateLimit?: boolean;
+  sweep?: boolean;
 }
 
 // Never blocks, so a suite's own traffic cannot trip the limiter.
@@ -33,6 +35,10 @@ export async function createTestApp(
   options: TestAppOptions = {},
 ): Promise<NestExpressApplication> {
   const builder = Test.createTestingModule({ imports: [AppModule] });
+
+  if (options.sweep !== true) {
+    builder.overrideProvider(ReservationExpiryScheduler).useValue({});
+  }
 
   if (options.rateLimit !== true) {
     builder.overrideProvider(ThrottlerStorage).useValue(unlimitedStorage);

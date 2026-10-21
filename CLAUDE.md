@@ -12,8 +12,9 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
    starting it.
 3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
    and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_5.md` are the completed
-   records. `docs/PHASE_6.md` and `docs/PHASE_7.md` are written but **not started**: treat them as
-   plans, not records, until the code exists.
+   records. `docs/PHASE_6.md` is **in progress**: slices 1 to 5 are in code and verified, and its
+   "Rishikimi i 2026-10-21" section holds proposed fixes and tests awaiting the owner's approval.
+   `docs/PHASE_7.md` is written but **not started**: treat it as a plan until the code exists.
 
 ### Amendments to the spec (agreed 2026-08-29)
 
