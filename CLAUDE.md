@@ -476,7 +476,8 @@ them from the Redis packages.
 
 ### PHASE 6 — complete (2026-10-21)
 
-Background jobs. Reasoning, findings and the broken-code proofs are in `docs/PHASE_6.md`. Slice 6
+Background jobs. `docs/PHASE_6.md` holds the code of every file; the version with the reasoning,
+findings and broken-code proofs is `git show 63fedbc:backend/docs/PHASE_6.md`. Slice 6
 (emails) is **left open** by the owner: not refused, revisited once there is a free provider
 (Phase 12 at the earliest), with password reset as an auth feature of its own.
 

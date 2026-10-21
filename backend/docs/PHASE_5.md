@@ -1,55 +1,8 @@
 # Faza 5 — Redis, Caching, Rate Limiting, BullMQ
 
-Përmbajtja e plotë e çdo fajli, në rendin e ndërtimit, **nxjerrë nga kodi i
-commit-uar** (`a1aa84b`). Nuk është kopje e një drafti: është ajo që rri në disk
-dhe ajo që lëshoi testet më poshtë. Po ndryshon kodi, ri-nxirre dokumentin.
+Kodi i çdo fajli të fazës, siç është në burim (`63fedbc`). Arsyetimi: `git show 96da660:backend/docs/PHASE_5.md`.
 
-Faza 5 është e mbaruar. Shënimi i fazës rri te `CLAUDE.md`; versioni me
-leksionin dhe arsyetimin te `git show 96da660:backend/docs/PHASE_5.md`.
-
-Commit-et: `8f63f77` (rate limiting), `480d650` (riorganizim), `a1aa84b`
-(cache dhe queue).
-
-## Rendi
-
-| # | Fajli | |
-| --- | --- | --- |
-| 1 | `compose.yaml` | ekziston |
-| 2 | `.env.example` | ekziston |
-| 3 | `backend/src/config/env.validation.ts` | ekziston |
-| 4 | `backend/src/config/redis.config.ts` | **e re** |
-| 5 | `backend/src/redis/redis.module.ts` | **e re** |
-| 6 | `backend/src/health/health.controller.ts` | ekziston |
-| 7 | `backend/src/rate-limit/redis-throttler.storage.ts` | **e re** |
-| 8 | `backend/src/rate-limit/strict-rate-limit.decorator.ts` | **e re** |
-| 9 | `backend/src/rate-limit/rate-limit.module.ts` | **e re** |
-| 10 | `backend/src/cache/cache-keys.ts` | **e re** |
-| 11 | `backend/src/cache/cache.service.ts` | **e re** |
-| 12 | `backend/src/cache/cache.module.ts` | **e re** |
-| 13 | `backend/src/common/dto/pagination-query.dto.ts` | ekziston |
-| 14 | `backend/src/app.module.ts` | ekziston |
-| 15 | `backend/src/auth/auth.controller.ts` | ekziston |
-| 16 | `backend/src/auth/auth.module.ts` | ekziston |
-| 17 | `backend/src/auth/refresh-token.service.ts` | ekziston |
-| 18 | `backend/src/event/event.controller.ts` | ekziston |
-| 19 | `backend/src/event/event.service.ts` | ekziston |
-| 20 | `backend/src/ticket-type/ticket-type.service.ts` | ekziston |
-| 21 | `backend/src/queue/queue.constants.ts` | **e re** |
-| 22 | `backend/src/queue/maintenance.processor.ts` | **e re** |
-| 23 | `backend/src/queue/maintenance.scheduler.ts` | **e re** |
-| 24 | `backend/src/queue/queue.module.ts` | **e re** |
-| 25 | `backend/test/create-test-app.ts` | ekziston |
-| 26 | `backend/test/cache.e2e-spec.ts` | **e re** |
-| 27 | `backend/test/rate-limit.e2e-spec.ts` | **e re** |
-
-Jashtë dokumentit: `test/concurrency-strategies.e2e-spec.ts` (vetëm riformatim,
-pa ndryshim real) dhe `package-lock.json` (gjenerohet nga `npm install`).
-
-## 0. Paketat
-
-```bash
-npm install ioredis @nestjs/throttler bullmq @nestjs/bullmq
-```
+## 1. `backend/package.json`, varësitë e shtuara
 
 ```json
 "@nestjs/bullmq": "^12.0.0",
@@ -58,9 +11,7 @@ npm install ioredis @nestjs/throttler bullmq @nestjs/bullmq
 "ioredis": "^5.11.1",
 ```
 
-## 1. `compose.yaml`
-
-*fajl ekzistues* — Shto vetëm servisin `redis` dhe volumin `redis-data`.
+## 2. `compose.yaml`
 
 ```yaml
 # Development infrastructure only.
@@ -122,9 +73,7 @@ volumes:
   redis_data:
 ```
 
-## 2. `.env.example`
-
-*fajl ekzistues* — Tetë rreshta të rinj. Të njëjtat shkojnë edhe te `.env`.
+## 3. `.env.example`
 
 ```bash
 # Copy to .env and adjust. .env is gitignored and must never be committed.
@@ -178,9 +127,7 @@ ADMIN_EMAIL=admin@example.com
 ADMIN_PASSWORD=replace_me_at_least_12_chars
 ```
 
-## 3. `backend/src/config/env.validation.ts`
-
-*fajl ekzistues* — Tetë fusha të reja brenda klasës. Asgjë jashtë klasës.
+## 4. `backend/src/config/env.validation.ts`
 
 ```ts
 import { plainToInstance, Transform, Type } from 'class-transformer';
@@ -352,9 +299,7 @@ export function validateEnv(
 }
 ```
 
-## 4. `backend/src/config/redis.config.ts`
-
-*fajl i ri*
+## 5. `backend/src/config/redis.config.ts`
 
 ```ts
 import { registerAs } from '@nestjs/config';
@@ -375,9 +320,7 @@ export const redisConfig = registerAs('redis', () => ({
 }));
 ```
 
-## 5. `backend/src/redis/redis.module.ts`
-
-*fajl i ri* — Tri opsionet fail-fast janë arsyeja që cache-i nuk e varon kërkesën.
+## 6. `backend/src/redis/redis.module.ts`
 
 ```ts
 import {
@@ -440,9 +383,7 @@ export class RedisModule implements OnApplicationShutdown {
 }
 ```
 
-## 6. `backend/src/health/health.controller.ts`
-
-*fajl ekzistues* — Redis-i hyn si varësi e dytë, dhe `status` fiton `degraded`.
+## 7. `backend/src/health/health.controller.ts`
 
 ```ts
 import {
@@ -551,9 +492,7 @@ export class HealthController {
 }
 ```
 
-## 7. `backend/src/rate-limit/redis-throttler.storage.ts`
-
-*fajl i ri*
+## 8. `backend/src/rate-limit/redis-throttler.storage.ts`
 
 ```ts
 
@@ -628,9 +567,7 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
 }
 ```
 
-## 8. `backend/src/rate-limit/strict-rate-limit.decorator.ts`
-
-*fajl i ri*
+## 9. `backend/src/rate-limit/strict-rate-limit.decorator.ts`
 
 ```ts
 import { SetMetadata } from "@nestjs/common";
@@ -643,9 +580,7 @@ export const StrictRateLimit = (): MethodDecorator =>
     SetMetadata(STRICT_RATE_LIMIT, true);
 ```
 
-## 9. `backend/src/rate-limit/rate-limit.module.ts`
-
-*fajl i ri*
+## 10. `backend/src/rate-limit/rate-limit.module.ts`
 
 ```ts
 import { Module } from '@nestjs/common';
@@ -660,9 +595,7 @@ import { RedisThrottlerStorage } from './redis-throttler.storage.js';
 export class RateLimitModule { }
 ```
 
-## 10. `backend/src/cache/cache-keys.ts`
-
-*fajl i ri*
+## 11. `backend/src/cache/cache-keys.ts`
 
 ```ts
 
@@ -673,9 +606,7 @@ export const cacheKeys = {
 } as const;
 ```
 
-## 11. `backend/src/cache/cache.service.ts`
-
-*fajl i ri* — Lock-u mban token dhe lirohet me compare-and-delete.
+## 12. `backend/src/cache/cache.service.ts`
 
 ```ts
 import { randomUUID } from 'node:crypto';
@@ -850,9 +781,7 @@ export class CacheService {
 }
 ```
 
-## 12. `backend/src/cache/cache.module.ts`
-
-*fajl i ri*
+## 13. `backend/src/cache/cache.module.ts`
 
 ```ts
 import { Global, Module } from '@nestjs/common';
@@ -871,9 +800,7 @@ import { CacheService } from './cache.service.js';
 export class CacheModule { }
 ```
 
-## 13. `backend/src/common/dto/pagination-query.dto.ts`
-
-*fajl ekzistues* — Vetëm `DEFAULT_PAGE_SIZE` del jashtë si eksport.
+## 14. `backend/src/common/dto/pagination-query.dto.ts`
 
 ```ts
 import { Type } from 'class-transformer';
@@ -897,9 +824,7 @@ export class PaginationQueryDto {
 }
 ```
 
-## 14. `backend/src/app.module.ts`
-
-*fajl ekzistues* — Lidhja e të gjithave: katër module, dy throttler, një guard global.
+## 15. `backend/src/app.module.ts`
 
 ```ts
 import { Module, ValidationPipe } from '@nestjs/common';
@@ -1012,9 +937,7 @@ import { QueueModule } from './queue/queue.module.js';
 export class AppModule { }
 ```
 
-## 15. `backend/src/auth/auth.controller.ts`
-
-*fajl ekzistues* — Vetëm `@StrictRateLimit()` mbi login dhe register.
+## 16. `backend/src/auth/auth.controller.ts`
 
 ```ts
 import {
@@ -1101,9 +1024,7 @@ export class AuthController {
 }
 ```
 
-## 16. `backend/src/auth/auth.module.ts`
-
-*fajl ekzistues* — Vetëm `RefreshTokenService` te `exports`, se QueueModule e kërkon.
+## 17. `backend/src/auth/auth.module.ts`
 
 ```ts
 import { Module } from '@nestjs/common';
@@ -1156,9 +1077,7 @@ import { RolesGuard } from './roles.guard.js';
 export class AuthModule { }
 ```
 
-## 17. `backend/src/auth/refresh-token.service.ts`
-
-*fajl ekzistues* — Vetëm metoda `purgeExpired`.
+## 18. `backend/src/auth/refresh-token.service.ts`
 
 ```ts
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -1288,9 +1207,7 @@ export class RefreshTokenService {
 }
 ```
 
-## 18. `backend/src/event/event.controller.ts`
-
-*fajl ekzistues* — Cache-i rri KËTU, mbi response DTO-n, jo te servisi.
+## 19. `backend/src/event/event.controller.ts`
 
 ```ts
 import {
@@ -1433,9 +1350,7 @@ export class EventController {
 }
 ```
 
-## 19. `backend/src/event/event.service.ts`
-
-*fajl ekzistues* — Invalidimi, gjithmonë PAS shkrimit.
+## 20. `backend/src/event/event.service.ts`
 
 ```ts
 import {
@@ -1646,9 +1561,7 @@ function assertDateOrder(startsAt: Date, endsAt: Date): void {
 }
 ```
 
-## 20. `backend/src/ticket-type/ticket-type.service.ts`
-
-*fajl ekzistues* — Invalidimi i detajit të eventit, se tier-i lexohet vetëm si pjesë e tij.
+## 21. `backend/src/ticket-type/ticket-type.service.ts`
 
 ```ts
 import {
@@ -1791,18 +1704,14 @@ export class TicketTypeService {
 }
 ```
 
-## 21. `backend/src/queue/queue.constants.ts`
-
-*fajl i ri*
+## 22. `backend/src/queue/queue.constants.ts`
 
 ```ts
 export const MAINTENANCE_QUEUE = 'maintenance';
 export const PURGE_EXPIRED_TOKENS = 'purge-expired-tokens';
 ```
 
-## 22. `backend/src/queue/maintenance.processor.ts`
-
-*fajl i ri*
+## 23. `backend/src/queue/maintenance.processor.ts`
 
 ```ts
 import { Processor, WorkerHost } from '@nestjs/bullmq';
@@ -1839,9 +1748,7 @@ export class MaintenanceProcessor extends WorkerHost implements OnModuleDestroy 
 }
 ```
 
-## 23. `backend/src/queue/maintenance.scheduler.ts`
-
-*fajl i ri*
+## 24. `backend/src/queue/maintenance.scheduler.ts`
 
 ```ts
 import { InjectQueue } from '@nestjs/bullmq';
@@ -1878,9 +1785,7 @@ export class MaintenanceScheduler implements OnApplicationBootstrap {
 }
 ```
 
-## 24. `backend/src/queue/queue.module.ts`
-
-*fajl i ri*
+## 25. `backend/src/queue/queue.module.ts`
 
 ```ts
 import { Module } from '@nestjs/common';
@@ -1917,9 +1822,7 @@ import { MaintenanceScheduler } from './maintenance.scheduler.js';
 export class QueueModule {}
 ```
 
-## 25. `backend/test/create-test-app.ts`
-
-*fajl ekzistues* — Pa këtë, throttler-i global i thyen 14 suitat e tjera.
+## 26. `backend/test/create-test-app.ts`
 
 ```ts
 import type { NestExpressApplication } from '@nestjs/platform-express';
@@ -1927,10 +1830,12 @@ import { Test } from '@nestjs/testing';
 import { ThrottlerStorage } from '@nestjs/throttler';
 import { AppModule } from '../src/app.module.js';
 import { configureApp } from '../src/app.setup.js';
+import { ReservationExpiryScheduler } from '../src/reservation/reservation-expiry.scheduler.js';
 
 export interface TestAppOptions {
   // Keep the real Redis-backed limiter. Only the rate-limit suite wants it.
   rateLimit?: boolean;
+  sweep?: boolean;
 }
 
 // Never blocks, so a suite's own traffic cannot trip the limiter.
@@ -1958,6 +1863,10 @@ export async function createTestApp(
 ): Promise<NestExpressApplication> {
   const builder = Test.createTestingModule({ imports: [AppModule] });
 
+  if (options.sweep !== true) {
+    builder.overrideProvider(ReservationExpiryScheduler).useValue({});
+  }
+
   if (options.rateLimit !== true) {
     builder.overrideProvider(ThrottlerStorage).useValue(unlimitedStorage);
   }
@@ -1972,9 +1881,7 @@ export async function createTestApp(
 }
 ```
 
-## 26. `backend/test/cache.e2e-spec.ts`
-
-*fajl i ri*
+## 27. `backend/test/cache.e2e-spec.ts`
 
 ```ts
 import type { NestExpressApplication } from '@nestjs/platform-express';
@@ -2327,9 +2234,7 @@ describe('Cache (e2e)', () => {
 });
 ```
 
-## 27. `backend/test/rate-limit.e2e-spec.ts`
-
-*fajl i ri*
+## 28. `backend/test/rate-limit.e2e-spec.ts`
 
 ```ts
 import type { NestExpressApplication } from '@nestjs/platform-express';
@@ -2437,42 +2342,8 @@ describe('Rate limiting (e2e)', () => {
 });
 ```
 
-## Verifikimi — i matur, jo i pritur
-
-```bash
-docker compose up -d                  # postgres + redis, të dy healthy
-npm run typecheck                     # pastër
-npm run lint                          # 0 errors
-npm test                              # 48 / 48
-npm run test:e2e                      # 225 / 225, 18 suita, 229 s
-```
-
-```bash
-docker exec event-ticketing-redis redis-cli zrange bull:maintenance:repeat 0 -1
-#   purge-expired-tokens          ← saktësisht një, pas 18 boot-eve
-
-docker exec event-ticketing-redis redis-cli config get maxmemory-policy
-#   noeviction
-```
-
-```
-GET /api/v1/health
-{"status":"ok","database":"up","cache":"up","uptimeSeconds":5}
-```
-
-Në log-un e e2e-ve dalin `ERROR` nga `CacheService` dhe `RedisThrottlerStorage`
-me `Connection is closed`. Janë **të qëllimshme**: `cache.e2e-spec.ts:336` dhe
-`rate-limit.e2e-spec.ts:93` thërrasin `brokenRedis.disconnect()` dhe pastaj
-kërkojnë që kërkesa të kalojë. Ato rreshta janë prova që fail-open punon.
-
 ## Ende e hapur
 
-- Cache dhe queue ndajnë një Redis me `noeviction`. Rritje e pakontrolluar e
-  cache-it bllokon `queue.add()` dhe shkrimet e rate limiter-it, dhe limiter-i
-  atëherë hap derën. Përgjigjja e prodhimit: dy instanca, cache `allkeys-lru`
-  dhe queue `noeviction`. Vendimi i shtyrë.
-- `X-Forwarded-For` dhe `trust proxy` nuk preken para Nginx-it në Fazën 11, pra
-  limiter-i çelësohet mbi adresën e socket-it.
-- `npm audit`: katër dobësi në prodhim në zinxhirin e Express 5 nën
-  `@nestjs/platform-express` (`proxy-addr` kritike, `multer`, `qs`). Asnjëra nga
-  paketat e Redis-it.
+- Cache dhe queue ndajnë një Redis me `noeviction`. Përgjigjja e prodhimit: dy instanca, cache `allkeys-lru` dhe queue `noeviction`. Vendimi i shtyrë.
+- `X-Forwarded-For` dhe `trust proxy` presin Nginx-in e Fazës 11; deri atëherë limiter-i çelësohet mbi adresën e socket-it.
+- `npm audit`: katër dobësi në prodhim në zinxhirin e Express 5 nën `@nestjs/platform-express` (`proxy-addr` kritike, `multer`, `qs`).
