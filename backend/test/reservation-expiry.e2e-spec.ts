@@ -3,7 +3,13 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { Queue } from 'bullmq';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { RESERVATION_QUEUE } from '../src/reservation/reservation-queue.js';
+import {
+  EXPIRE_RESERVATION,
+  EXPIRY_PRIORITY,
+  RESERVATION_QUEUE,
+  SWEEP_EXPIRED,
+  SWEEP_PRIORITY,
+} from '../src/reservation/reservation-queue.js';
 import { ReservationService } from '../src/reservation/reservation.service.js';
 import { createTestApp } from './create-test-app.js';
 import { errorCode } from './support/race.js';
@@ -83,14 +89,44 @@ describe('Reservation expiry (e2e)', () => {
     return created.body.id;
   }
 
-  async function reserve(quantity: number): Promise<string> {
+  async function reserve(
+    quantity: number,
+    ticketTypeId = tier,
+  ): Promise<string> {
     const response = await request(app.getHttpServer())
       .post('/api/v1/reservations')
       .set('Authorization', `Bearer ${buyer.token}`)
-      .send({ ticketTypeId: tier, quantity })
+      .send({ ticketTypeId, quantity })
       .expect(201);
 
     return response.body.id;
+  }
+
+  // Runs the job POST /reservations queued now, instead of after the TTL.
+  async function promoteExpiry(id: string): Promise<void> {
+    const job = await queue.getJob(`expire-${id}`);
+
+    if (job === undefined) {
+      throw new Error(`No expiry job for ${id}`);
+    }
+
+    await job.promote();
+  }
+
+  async function jobStateOf(id: string): Promise<string> {
+    return queue.getJobState(`expire-${id}`);
+  }
+
+  // Ceiling down to what is left, so returning any ticket trips the CHECK.
+  async function poison(tierId: string): Promise<void> {
+    await dataSource.query(
+      'UPDATE ticket_types SET quantity_total = quantity_available WHERE id = $1',
+      [tierId],
+    );
+  }
+
+  function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   // Makes a reservation due without waiting out RESERVATION_TTL_MINUTES.
@@ -136,11 +172,22 @@ describe('Reservation expiry (e2e)', () => {
     return false;
   }
 
-  beforeAll(async () => {
+  // Its own function so the shutdown test can boot a fresh app.
+  async function boot(): Promise<void> {
     app = await createTestApp();
     dataSource = app.get(DataSource);
     reservations = app.get(ReservationService);
     queue = app.get<Queue>(getQueueToken(RESERVATION_QUEUE));
+  }
+
+  beforeAll(async () => {
+    await boot();
+    // sweep: false stops this app registering one; it cannot stop a dev boot's.
+    await queue.removeJobScheduler(SWEEP_EXPIRED);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   afterAll(async () => {
@@ -295,6 +342,23 @@ describe('Reservation expiry (e2e)', () => {
       expect(errorCode(failure)).toBe('23514');
       expect(await availableOf(tier)).toBe(100);
     });
+
+    it('can be sold again once released', async () => {
+      const small = await publishedTier(10);
+      const id = await reserve(10, small);
+
+      await request(app.getHttpServer())
+        .post('/api/v1/reservations')
+        .set('Authorization', `Bearer ${buyer.token}`)
+        .send({ ticketTypeId: small, quantity: 1 })
+        .expect(409);
+
+      await backdate(id);
+      expect(await reservations.expireIfDue(id)).toBe(true);
+
+      await reserve(10, small);
+      expect(await availableOf(small)).toBe(0);
+    });
   });
 
   describe('sweepExpired', () => {
@@ -341,6 +405,24 @@ describe('Reservation expiry (e2e)', () => {
       expect(await reservations.sweepExpired()).toBe(0);
       expect(await statusOf(id)).toBe('PENDING');
       expect(await availableOf(tier)).toBe(98);
+    });
+
+    it('releases the rest of the batch when one row fails', async () => {
+      const poisoned = await publishedTier(100);
+      const bad = await reserve(5, poisoned);
+      const good = await reserve(3);
+
+      await backdate(good);
+      // Older than `good`, so the sweep meets it first.
+      await dataSource.query(
+        "UPDATE reservations SET expires_at = now() - interval '2 minutes' WHERE id = $1",
+        [bad],
+      );
+      await poison(poisoned);
+
+      expect(await reservations.sweepExpired()).toBe(1);
+      expect(await statusOf(good)).toBe('EXPIRED');
+      expect(await statusOf(bad)).toBe('PENDING');
     });
 
     // The index was written in Phase 3 and used by nobody until now. Seeded
@@ -414,6 +496,218 @@ describe('Reservation expiry (e2e)', () => {
       const mine = delayed.filter((job) => job.id === `expire-${id}`);
 
       expect(mine).toHaveLength(1);
+    });
+
+    it('still creates the reservation when the job cannot be queued', async () => {
+      vi.spyOn(queue, 'add').mockRejectedValue(
+        new Error('Connection is closed.'),
+      );
+
+      const id = await reserve(2);
+
+      expect(await statusOf(id)).toBe('PENDING');
+      expect(await queue.getJob(`expire-${id}`)).toBeUndefined();
+    });
+
+    // Measured with Redis down: queue.add was still pending after 10 s.
+    it('does not wait on a queue.add that never settles', async () => {
+      vi.spyOn(queue, 'add').mockReturnValue(
+        new Promise<never>(() => undefined),
+      );
+
+      const started = Date.now();
+      const id = await reserve(2);
+
+      expect(Date.now() - started).toBeLessThan(3000);
+      expect(await statusOf(id)).toBe('PENDING');
+    });
+  });
+
+  // The processor holds this same ReservationService, so spies on it reach the worker.
+  describe('failed jobs', () => {
+    it('retries a transient failure and then succeeds', async () => {
+      const id = await reserve(4);
+
+      await backdate(id);
+
+      const expire = vi
+        .spyOn(reservations, 'expireIfDue')
+        .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'));
+
+      await promoteExpiry(id);
+
+      expect(
+        await waitUntil(async () => (await jobStateOf(id)) === 'completed'),
+      ).toBe(true);
+      expect(expire).toHaveBeenCalledTimes(2);
+      expect(await statusOf(id)).toBe('EXPIRED');
+      expect(await availableOf(tier)).toBe(100);
+    });
+
+    // Real defaults, so about 15 s: 1 + 2 + 4 + 8 seconds between five attempts.
+    it('backs off, gives up after five attempts, and leaves the rest to the sweep', async () => {
+      const id = await reserve(4);
+
+      await backdate(id);
+
+      const calledAt: number[] = [];
+
+      vi.spyOn(reservations, 'expireIfDue').mockImplementation(() => {
+        calledAt.push(Date.now());
+
+        return Promise.reject(new Error('Connection terminated unexpectedly'));
+      });
+
+      await promoteExpiry(id);
+
+      expect(
+        await waitUntil(async () => (await jobStateOf(id)) === 'failed', 25000),
+      ).toBe(true);
+      expect(calledAt).toHaveLength(5);
+
+      const gaps = calledAt.slice(1).map((at, index) => at - calledAt[index]);
+
+      expect(gaps[0]).toBeGreaterThanOrEqual(900);
+
+      // Each gap roughly doubles; plain "longer" would pass a fixed backoff by luck.
+      for (let index = 1; index < gaps.length; index += 1) {
+        expect(gaps[index]).toBeGreaterThan(gaps[index - 1] * 1.5);
+      }
+
+      // The failed set is for reading; recovery never asks Redis.
+      vi.restoreAllMocks();
+      expect(await reservations.sweepExpired()).toBe(1);
+      expect(await statusOf(id)).toBe('EXPIRED');
+    }, 30000);
+
+    it('completes rather than fails when there is nothing to expire', async () => {
+      const id = await reserve(4);
+
+      await promoteExpiry(id);
+
+      expect(
+        await waitUntil(async () => (await jobStateOf(id)) === 'completed'),
+      ).toBe(true);
+      expect((await queue.getJob(`expire-${id}`))?.returnvalue).toBe(0);
+      expect(await statusOf(id)).toBe('PENDING');
+    });
+  });
+
+  describe('scaling', () => {
+    it('never runs more than five jobs at once', async () => {
+      let inFlight = 0;
+      let peak = 0;
+      let finished = 0;
+
+      vi.spyOn(reservations, 'expireIfDue').mockImplementation(async () => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await sleep(200);
+        inFlight -= 1;
+        finished += 1;
+
+        return false;
+      });
+
+      await queue.addBulk(
+        Array.from({ length: 12 }, () => ({
+          name: EXPIRE_RESERVATION,
+          data: { reservationId: UNKNOWN_ID },
+        })),
+      );
+
+      expect(await waitUntil(() => Promise.resolve(finished === 12))).toBe(
+        true,
+      );
+      // Five, not twelve: the limit is reached and held.
+      expect(peak).toBe(5);
+    });
+
+    // addBulk lands all six in one MULTI, so the worker sees both kinds waiting.
+    it('runs a single expiry before a waiting sweep', async () => {
+      const order: string[] = [];
+
+      vi.spyOn(reservations, 'sweepExpired').mockImplementation(() => {
+        order.push('sweep');
+
+        return Promise.resolve(0);
+      });
+      vi.spyOn(reservations, 'expireIfDue').mockImplementation(() => {
+        order.push('expire');
+
+        return Promise.resolve(false);
+      });
+
+      await queue.addBulk([
+        ...Array.from({ length: 3 }, () => ({
+          name: SWEEP_EXPIRED,
+          data: {},
+          opts: { priority: SWEEP_PRIORITY },
+        })),
+        ...Array.from({ length: 3 }, () => ({
+          name: EXPIRE_RESERVATION,
+          data: { reservationId: UNKNOWN_ID },
+          opts: { priority: EXPIRY_PRIORITY },
+        })),
+      ]);
+
+      expect(await waitUntil(() => Promise.resolve(order.length === 6))).toBe(
+        true,
+      );
+      expect(order).toEqual([
+        'expire',
+        'expire',
+        'expire',
+        'sweep',
+        'sweep',
+        'sweep',
+      ]);
+    });
+
+    // Closes the suite's app mid-job, then boots a fresh one to read the result.
+    it('lets the job in flight finish when the app closes', async () => {
+      const id = await reserve(4);
+
+      await backdate(id);
+
+      const expireIfDue = reservations.expireIfDue.bind(reservations);
+      let started = false;
+
+      vi.spyOn(reservations, 'expireIfDue').mockImplementation(
+        async (reservationId) => {
+          started = true;
+          await sleep(500);
+
+          return expireIfDue(reservationId);
+        },
+      );
+
+      await promoteExpiry(id);
+      expect(await waitUntil(() => Promise.resolve(started))).toBe(true);
+
+      await app.close();
+      await boot();
+
+      expect(await statusOf(id)).toBe('EXPIRED');
+      expect(await availableOf(tier)).toBe(100);
+    }, 30000);
+
+    // A failure after the status UPDATE must take the UPDATE with it.
+    it('leaves no half-expired reservation when the release fails', async () => {
+      const poisoned = await publishedTier(100);
+      const id = await reserve(5, poisoned);
+
+      await backdate(id);
+      await poison(poisoned);
+
+      const failure = await reservations.expireIfDue(id).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+
+      expect(errorCode(failure)).toBe('23514');
+      expect(await statusOf(id)).toBe('PENDING');
+      expect(await availableOf(poisoned)).toBe(95);
     });
   });
 });

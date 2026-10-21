@@ -2,6 +2,7 @@ import {
   ConflictException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
@@ -25,9 +26,12 @@ import type { Queue } from 'bullmq';
 
 const RESERVATION_NOT_FOUND = 'Reservation not found';
 const TICKET_TYPE_NOT_FOUND = 'Ticket type not found';
+const QUEUE_ADD_TIMEOUT_MS = 1000;
 
 @Injectable()
 export class ReservationService {
+  private readonly logger = new Logger(ReservationService.name);
+
   constructor(
     @InjectRepository(Reservation)
     private readonly reservationsRepo: Repository<Reservation>,
@@ -83,7 +87,15 @@ export class ReservationService {
       );
     });
 
-    await this.scheduleExpiry(reservation);
+    try {
+      await this.scheduleExpiry(reservation);
+    } catch (error: unknown) {
+      // Already committed: a 500 here invites a retry that holds a second batch.
+      this.logger.error(
+        `Expiry job not queued for reservation ${reservation.id}; the sweep will release it`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
 
     return reservation;
   }
@@ -190,15 +202,35 @@ export class ReservationService {
   }
 
   private async scheduleExpiry(reservation: Reservation): Promise<void> {
-    await this.expiryQueue.add(
-      EXPIRE_RESERVATION,
-      { reservationId: reservation.id },
-      {
-        jobId: `expire-${reservation.id}`,
-        delay: Math.max(0, reservation.expiresAt.getTime() - Date.now()),
-        priority: EXPIRY_PRIORITY,
-      },
-    );
+    let timer: NodeJS.Timeout | undefined;
+
+    // ioredis holds commands while Redis is down, so add() alone never settles.
+    const timedOut = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error(`queue.add timed out after ${QUEUE_ADD_TIMEOUT_MS} ms`),
+          ),
+        QUEUE_ADD_TIMEOUT_MS,
+      );
+    });
+
+    try {
+      await Promise.race([
+        this.expiryQueue.add(
+          EXPIRE_RESERVATION,
+          { reservationId: reservation.id },
+          {
+            jobId: `expire-${reservation.id}`,
+            delay: Math.max(0, reservation.expiresAt.getTime() - Date.now()),
+            priority: EXPIRY_PRIORITY,
+          },
+        ),
+        timedOut,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async expireIfDue(id: string): Promise<boolean> {
@@ -253,8 +285,16 @@ export class ReservationService {
     let expired = 0;
 
     for (const reservation of due) {
-      if (await this.expireIfDue(reservation.id)) {
-        expired += 1;
+      try {
+        if (await this.expireIfDue(reservation.id)) {
+          expired += 1;
+        }
+      } catch (error: unknown) {
+        // One bad row must not stop the batch; the next sweep retries it.
+        this.logger.error(
+          `Could not expire reservation ${reservation.id}`,
+          error instanceof Error ? error.stack : String(error),
+        );
       }
     }
 

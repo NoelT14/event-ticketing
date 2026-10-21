@@ -11,10 +11,9 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
    database, architecture, and operations tracks). Read the section for the current phase before
    starting it.
 3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
-   and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_5.md` are the completed
-   records. `docs/PHASE_6.md` is **in progress**: slices 1 to 5 are in code and verified, and its
-   "Rishikimi i 2026-10-21" section holds proposed fixes and tests awaiting the owner's approval.
-   `docs/PHASE_7.md` is written but **not started**: treat it as a plan until the code exists.
+   and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_6.md` are the completed
+   records. `docs/PHASE_7.md` is written but **not started**: treat it as a plan until the code
+   exists.
 
 ### Amendments to the spec (agreed 2026-08-29)
 
@@ -474,3 +473,42 @@ deferred; `X-Forwarded-For` and `trust proxy` stay untouched until Nginx arrives
 limiter keys on the socket address; and `npm audit` reports four production advisories in the
 Express 5 chain under `@nestjs/platform-express` (`proxy-addr` critical, `multer`, `qs`), none of
 them from the Redis packages.
+
+### PHASE 6 — complete (2026-10-21)
+
+Background jobs. Reasoning, findings and the broken-code proofs are in `docs/PHASE_6.md`. Slice 6
+(emails) is **left open** by the owner: not refused, revisited once there is a free provider
+(Phase 12 at the earliest), with password reset as an auth feature of its own.
+
+Delivered and verified: a delayed BullMQ job per reservation (`jobId: expire-<uuid>`, priority 1)
+queued after the commit; `expireIfDue`, idempotent by state through one guarded
+`UPDATE ... WHERE status = 'PENDING' AND expires_at <= now()` that returns inventory only when
+`affected === 1`; a per-minute sweep (`upsertJobScheduler`, priority 5) over `(status, expires_at)`
+that releases reservations whose job was lost; 5 attempts with exponential backoff, failed jobs kept
+24 h for diagnosis only; `concurrency: 5` read against `DB_POOL_MAX=10`; `worker.close()` in
+`onModuleDestroy`. 48 unit and 254 e2e tests green, typecheck, lint and build clean, and every new
+test was seen failing against code broken the one way it guards.
+
+Five things worth carrying forward:
+- **BullMQ 6 rejects `:` in a custom job id** (outside the legacy three-part repeat form), because
+  `:` separates Redis key segments. `expire:<id>` made every `POST /reservations` return 500, and
+  nothing short of a real Redis could see it.
+- **Work after a commit must not fail the request.** A failed `queue.add` returned 500 for a
+  reservation already holding tickets, inviting a retry that holds a second batch. With Redis down
+  it does not fail at all: the producer connection is non-blocking, so ioredis keeps its offline
+  queue and 20 retries, and the call was still pending after 10 s. Decided **fail-open**:
+  `queue.add` races a 1 s timer, a failure is logged, and the sweep releases the reservation.
+- **A transaction per row is not isolation per row.** One row's exception escaped the sweep's loop
+  and stopped the batch, and ordering by `expires_at` put the same poisoned row first every minute.
+  It needs a `try/catch` per row.
+- **`queue.drain(true)` does not stop a job scheduler** (measured: 7 jobs in 3 s after a drain). A
+  schedule written by `start:dev` lives in the shared Redis and fires during e2e runs, so the expiry
+  suite removes it in `beforeAll`. Do not run `start:dev` and `test:e2e` together: its worker takes
+  the tests' jobs.
+- **`onModuleDestroy` earns its place although `@nestjs/bullmq` closes workers itself.** It does so
+  in `onApplicationShutdown`, the phase in which TypeORM destroys the `DataSource`; with the hook
+  removed, the in-flight job's write was lost.
+
+Deliberately still open: the gap between the commit and `queue.add` stays, covered by the sweep,
+until the Phase 7 outbox; and during a Redis outage each new reservation leaves a command in
+ioredis's offline queue until its retries run out.
