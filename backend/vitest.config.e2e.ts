@@ -10,5 +10,8 @@ export default defineConfig({
     // The end-to-end suite talks to one real database. Running files in
     // parallel would let them interfere with each other's state.
     fileParallelism: false,
+
+    // Removes the Kafka topics each test app created.
+    globalSetup: ['./test/kafka-global-setup.ts'],
   },
 });

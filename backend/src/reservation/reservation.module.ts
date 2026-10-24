@@ -4,13 +4,14 @@ import { ConfigModule } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuthModule } from '../auth/auth.module.js';
 import { appConfig } from '../config/app.config.js';
+import { KafkaModule } from '../kafka/kafka.module.js';
 import { OutboxModule } from '../outbox/outbox.module.js';
 import { Payment } from '../payment/payment.entity.js';
 import { TicketType } from '../ticket-type/ticket-type.entity.js';
 import { User } from '../users/user.entity.js';
 import { Reservation } from './reservation.entity.js';
 import { ReservationController } from './reservation.controller.js';
-import { ReservationExpiryListener } from './reservation-expiry.listener.js';
+import { ReservationExpiryConsumer } from './reservation-expiry.consumer.js';
 import { ReservationExpiryProcessor } from './reservation-expiry.processor.js';
 import { ReservationExpiryScheduler } from './reservation-expiry.scheduler.js';
 import { RESERVATION_QUEUE } from './reservation-queue.js';
@@ -25,6 +26,7 @@ import { ReservationService } from './reservation.service.js';
     ConfigModule.forFeature(appConfig),
     AuthModule,
     OutboxModule,
+    KafkaModule,
 
     // Five attempts with exponential backoff covers about 30 seconds of
     // transient failure: enough for a database restart, short of a real defect.
@@ -45,7 +47,7 @@ import { ReservationService } from './reservation.service.js';
     ReservationService,
     ReservationExpiryProcessor,
     ReservationExpiryScheduler,
-    ReservationExpiryListener,
+    ReservationExpiryConsumer,
   ],
   exports: [ReservationService],
 })

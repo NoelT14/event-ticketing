@@ -23,6 +23,9 @@ export class OutboxEvent {
   @Column({ type: 'jsonb' })
   payload: Record<string, unknown>;
 
+  @Column({ type: 'int', default: 1 })
+  version: number;
+
   // Identity column: Postgres assigns it, and pg returns bigint as a string.
   @Column({ type: 'bigint', insert: false, update: false })
   position: string;

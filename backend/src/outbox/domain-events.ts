@@ -19,10 +19,13 @@ export type ReservationExpiredPayload = {
   quantity: number;
 };
 
+// v2 added ticketTypeId and quantity, which the sales projection needs.
 export type PaymentCompletedPayload = {
   paymentId: string;
   reservationId: string;
   userId: string;
+  ticketTypeId: string;
+  quantity: number;
   amountCredits: number;
 };
 
@@ -33,6 +36,13 @@ export type DomainEventPayloads = {
 };
 
 export type DomainEventName = keyof DomainEventPayloads;
+
+// Written with every event. Bump it whenever a payload changes shape.
+export const DomainEventVersion: { readonly [E in DomainEventName]: number } = {
+  [DomainEvent.ReservationCreated]: 1,
+  [DomainEvent.ReservationExpired]: 1,
+  [DomainEvent.PaymentCompleted]: 2,
+};
 
 // One payment per reservation, so all three share its aggregate and its order.
 export type AggregateType = 'reservation';

@@ -23,7 +23,8 @@ import { RateLimitModule } from './rate-limit/rate-limit.module.js';
 import { STRICT_RATE_LIMIT } from './rate-limit/strict-rate-limit.decorator.js';
 import { RedisThrottlerStorage } from './rate-limit/redis-throttler.storage.js';
 import { QueueModule } from './queue/queue.module.js';
-import { EventEmitterModule } from '@nestjs/event-emitter';
+import { kafkaConfig } from './config/kafka.config.js';
+import { SalesModule } from './sales/sales.module.js';
 
 @Module({
   imports: [
@@ -37,7 +38,7 @@ import { EventEmitterModule } from '@nestjs/event-emitter';
       // its variables injected and reads no file at all.
       envFilePath: '../.env',
 
-      load: [appConfig, databaseConfig, authConfig, redisConfig],
+      load: [appConfig, databaseConfig, authConfig, redisConfig, kafkaConfig],
       validate: validateEnv,
     }),
     RedisModule,
@@ -71,7 +72,6 @@ import { EventEmitterModule } from '@nestjs/event-emitter';
       }),
     }),
     QueueModule,
-    EventEmitterModule.forRoot(),
     DatabaseModule,
     HealthModule,
     // UsersModule arrives through AuthModule
@@ -81,6 +81,7 @@ import { EventEmitterModule } from '@nestjs/event-emitter';
     TicketTypeModule,
     CreditsModule,
     ReservationModule,
+    SalesModule,
   ],
   providers: [
     {

@@ -28,7 +28,7 @@ interface Account {
   token: string;
 }
 
-// Truncates outbox, payments, reservations, ticket_types, events, users, organizations.
+// Truncates outbox, inbox, ticket_type_sales, payments, reservations, ticket_types, events, users, organizations.
 describe('Reservation expiry (e2e)', () => {
   let app: NestExpressApplication;
   let dataSource: DataSource;
@@ -105,17 +105,25 @@ describe('Reservation expiry (e2e)', () => {
     return response.body.id;
   }
 
-  // Publishes ReservationCreated, then runs the job its listener queued, instead of after the TTL.
+  // Publishes ReservationCreated, waits for the Kafka consumer to queue the job, then runs it now.
   async function promoteExpiry(id: string): Promise<void> {
     await relay.publishBatch();
 
+    const queued = await jobQueued(id);
     const job = await queue.getJob(`expire-${id}`);
 
-    if (job === undefined) {
+    if (!queued || job === undefined) {
       throw new Error(`No expiry job for ${id}`);
     }
 
     await job.promote();
+  }
+
+  async function jobQueued(id: string): Promise<boolean> {
+    return waitUntil(
+      async () => (await queue.getJob(`expire-${id}`)) !== undefined,
+      20000,
+    );
   }
 
   async function jobStateOf(id: string): Promise<string> {
@@ -158,17 +166,6 @@ describe('Reservation expiry (e2e)', () => {
     );
 
     return rows[0]?.status;
-  }
-
-  async function outboxOf(
-    id: string,
-  ): Promise<
-    { attempts: number; last_error: string | null; published_at: Date | null }[]
-  > {
-    return dataSource.query(
-      'SELECT attempts, last_error, published_at FROM outbox WHERE aggregate_id = $1',
-      [id],
-    );
   }
 
   async function waitUntil(
@@ -221,7 +218,7 @@ describe('Reservation expiry (e2e)', () => {
     await queue.drain(true);
 
     await dataSource.query(
-      'TRUNCATE TABLE outbox, payments, reservations, ticket_types, events, users, organizations CASCADE',
+      'TRUNCATE TABLE outbox, inbox, ticket_type_sales, payments, reservations, ticket_types, events, users, organizations CASCADE',
     );
 
     admin = await registerAndLogin('admin@example.com', 'ADMIN');
@@ -471,17 +468,18 @@ describe('Reservation expiry (e2e)', () => {
   });
 
   describe('the queued job', () => {
-    // The Phase 6 gap, closed: the request writes the event, never Redis.
-    it('is scheduled by the relay, not by POST /reservations', async () => {
+    // The request writes the event, never Redis; the job comes from the Kafka consumer.
+    it('is scheduled through Kafka, not by POST /reservations', async () => {
       const id = await reserve(2);
 
       expect(await queue.getJob(`expire-${id}`)).toBeUndefined();
 
       expect(await relay.publishBatch()).toBe(1);
+      expect(await jobQueued(id)).toBe(true);
       expect(await queue.getJobState(`expire-${id}`)).toBe('delayed');
-    });
+    }, 30000);
 
-    // End to end: the relay publishes, the listener queues, the worker expires.
+    // End to end: the relay publishes, the consumer queues, the worker expires.
     it('expires the reservation once the worker runs it', async () => {
       const id = await reserve(3);
 
@@ -494,13 +492,14 @@ describe('Reservation expiry (e2e)', () => {
 
       expect(expired).toBe(true);
       expect(await availableOf(tier)).toBe(100);
-    });
+    }, 30000);
 
-    // A republished event must not be able to queue a second expiry for one row.
+    // A redelivered event must not be able to queue a second expiry for one row.
     it('refuses a second job under the same deterministic id', async () => {
       const id = await reserve(1);
 
       await relay.publishBatch();
+      expect(await jobQueued(id)).toBe(true);
       await queue.add(
         'expire-reservation',
         { reservationId: id },
@@ -513,49 +512,7 @@ describe('Reservation expiry (e2e)', () => {
       const mine = delayed.filter((job) => job.id === `expire-${id}`);
 
       expect(mine).toHaveLength(1);
-    });
-
-    // Also proves suppressErrors: false, or the failure would be marked published.
-    it('keeps the event in the outbox when the job cannot be queued', async () => {
-      const id = await reserve(2);
-
-      vi.spyOn(queue, 'add').mockRejectedValue(
-        new Error('Connection is closed.'),
-      );
-
-      expect(await relay.publishBatch()).toBe(0);
-      expect(await outboxOf(id)).toEqual([
-        {
-          attempts: 1,
-          last_error: 'Connection is closed.',
-          published_at: null,
-        },
-      ]);
-
-      vi.restoreAllMocks();
-
-      expect(await relay.publishBatch()).toBe(1);
-      expect(await queue.getJobState(`expire-${id}`)).toBe('delayed');
-    });
-
-    // Measured with Redis down: queue.add was still pending after 10 s.
-    it('does not let a queue.add that never settles hold the relay', async () => {
-      const id = await reserve(2);
-
-      vi.spyOn(queue, 'add').mockReturnValue(
-        new Promise<never>(() => undefined),
-      );
-
-      const started = Date.now();
-
-      expect(await relay.publishBatch()).toBe(0);
-      expect(Date.now() - started).toBeLessThan(3000);
-
-      const [row] = await outboxOf(id);
-
-      expect(row?.attempts).toBe(1);
-      expect(row?.last_error).toContain('timed out');
-    });
+    }, 30000);
   });
 
   // The processor holds this same ReservationService, so spies on it reach the worker.
@@ -577,7 +534,7 @@ describe('Reservation expiry (e2e)', () => {
       expect(expire).toHaveBeenCalledTimes(2);
       expect(await statusOf(id)).toBe('EXPIRED');
       expect(await availableOf(tier)).toBe(100);
-    });
+    }, 30000);
 
     // Real defaults, so about 15 s: 1 + 2 + 4 + 8 seconds between five attempts.
     it('backs off, gives up after five attempts, and leaves the rest to the sweep', async () => {
@@ -612,7 +569,7 @@ describe('Reservation expiry (e2e)', () => {
       vi.restoreAllMocks();
       expect(await reservations.sweepExpired()).toBe(1);
       expect(await statusOf(id)).toBe('EXPIRED');
-    }, 30000);
+    }, 45000);
 
     it('completes rather than fails when there is nothing to expire', async () => {
       const id = await reserve(4);
@@ -624,7 +581,7 @@ describe('Reservation expiry (e2e)', () => {
       ).toBe(true);
       expect((await queue.getJob(`expire-${id}`))?.returnvalue).toBe(0);
       expect(await statusOf(id)).toBe('PENDING');
-    });
+    }, 30000);
   });
 
   describe('scaling', () => {

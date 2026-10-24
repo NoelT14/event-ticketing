@@ -1,9 +1,11 @@
+import confluent from '@confluentinc/kafka-javascript';
 import { getQueueToken } from '@nestjs/bullmq';
-import { EventEmitter2 } from '@nestjs/event-emitter';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { Queue } from 'bullmq';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
+import type { EventEnvelope } from '../src/kafka/event-envelope.js';
+import { KafkaService } from '../src/kafka/kafka.service.js';
 import { DomainEvent } from '../src/outbox/domain-events.js';
 import { OUTBOX_QUEUE, PUBLISH_OUTBOX } from '../src/outbox/outbox-queue.js';
 import { MAX_ATTEMPTS, OutboxRelay } from '../src/outbox/outbox.relay.js';
@@ -21,6 +23,7 @@ import {
 } from './support/race.js';
 
 const PASSWORD = 'a-long-enough-password';
+const { ErrorCodes, KafkaJSError } = confluent.KafkaJS;
 
 function isoIn(days: number): string {
   return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
@@ -44,13 +47,13 @@ interface OutboxState {
   locked: boolean;
 }
 
-// Truncates outbox, payments, reservations, ticket_types, events, users, organizations.
+// Truncates outbox, inbox, ticket_type_sales, payments, reservations, ticket_types, events, users, organizations.
 describe('Outbox (e2e)', () => {
   let app: NestExpressApplication;
   let dataSource: DataSource;
   let reservations: ReservationService;
   let relay: OutboxRelay;
-  let emitter: EventEmitter2;
+  let kafka: KafkaService;
   let expiryQueue: Queue;
 
   let admin: Account;
@@ -156,18 +159,20 @@ describe('Outbox (e2e)', () => {
     );
   }
 
-  // Records what the relay emits, in order, and still emits it.
-  function recordEmissions(): string[] {
-    const emitted: string[] = [];
-    const emitAsync = emitter.emitAsync.bind(emitter);
+  // Records what the relay sends to Kafka, in order, and still sends it.
+  function recordPublished(): string[] {
+    const published: string[] = [];
+    const publish = kafka.publish.bind(kafka);
 
-    vi.spyOn(emitter, 'emitAsync').mockImplementation((event, ...values) => {
-      emitted.push(`${String(event)} ${String(values[0].reservationId)}`);
+    vi.spyOn(kafka, 'publish').mockImplementation((topic, message) => {
+      const envelope: EventEnvelope = JSON.parse(String(message.value));
 
-      return emitAsync(event, ...values);
+      published.push(`${envelope.eventType} ${envelope.aggregateId}`);
+
+      return publish(topic, message);
     });
 
-    return emitted;
+    return published;
   }
 
   async function explain(sql: string): Promise<string> {
@@ -183,7 +188,7 @@ describe('Outbox (e2e)', () => {
     dataSource = app.get(DataSource);
     reservations = app.get(ReservationService);
     relay = app.get(OutboxRelay);
-    emitter = app.get(EventEmitter2);
+    kafka = app.get(KafkaService);
     expiryQueue = app.get<Queue>(getQueueToken(RESERVATION_QUEUE));
 
     // A dev boot's relay or sweep would race this suite's own calls.
@@ -206,7 +211,7 @@ describe('Outbox (e2e)', () => {
     await expiryQueue.drain(true);
 
     await dataSource.query(
-      'TRUNCATE TABLE outbox, payments, reservations, ticket_types, events, users, organizations CASCADE',
+      'TRUNCATE TABLE outbox, inbox, ticket_type_sales, payments, reservations, ticket_types, events, users, organizations CASCADE',
     );
 
     admin = await registerAndLogin('admin@example.com', 'ADMIN');
@@ -281,7 +286,7 @@ describe('Outbox (e2e)', () => {
       const id = await reserve(2);
 
       const rows: unknown[] = await dataSource.query(
-        'SELECT aggregate_type, aggregate_id, event_type, payload, published_at, attempts FROM outbox',
+        'SELECT aggregate_type, aggregate_id, event_type, version, payload, published_at, attempts FROM outbox',
       );
       const expiry: { expires_at: Date }[] = await dataSource.query(
         'SELECT expires_at FROM reservations WHERE id = $1',
@@ -293,6 +298,7 @@ describe('Outbox (e2e)', () => {
           aggregate_type: 'reservation',
           aggregate_id: id,
           event_type: DomainEvent.ReservationCreated,
+          version: 1,
           payload: {
             reservationId: id,
             ticketTypeId: tier,
@@ -354,16 +360,19 @@ describe('Outbox (e2e)', () => {
         [id],
       );
       const rows: unknown[] = await dataSource.query(
-        'SELECT payload FROM outbox WHERE event_type = $1',
+        'SELECT version, payload FROM outbox WHERE event_type = $1',
         [DomainEvent.PaymentCompleted],
       );
 
       expect(rows).toEqual([
         {
+          version: 2,
           payload: {
             paymentId: payments[0]?.id,
             reservationId: id,
             userId: buyer.id,
+            ticketTypeId: tier,
+            quantity: 2,
             amountCredits: 50,
           },
         },
@@ -397,10 +406,10 @@ describe('Outbox (e2e)', () => {
       await backdate(first);
       await reservations.expireIfDue(first);
 
-      const emitted = recordEmissions();
+      const published = recordPublished();
 
       expect(await relay.publishBatch()).toBe(3);
-      expect(emitted).toEqual([
+      expect(published).toEqual([
         `${DomainEvent.ReservationCreated} ${first}`,
         `${DomainEvent.ReservationCreated} ${second}`,
         `${DomainEvent.ReservationExpired} ${first}`,
@@ -427,10 +436,10 @@ describe('Outbox (e2e)', () => {
         [DomainEvent.ReservationExpired],
       );
 
-      const emitted = recordEmissions();
+      const published = recordPublished();
 
       expect(await relay.publishBatch()).toBe(2);
-      expect(emitted).toEqual([
+      expect(published).toEqual([
         `${DomainEvent.ReservationCreated} ${id}`,
         `${DomainEvent.ReservationExpired} ${id}`,
       ]);
@@ -450,13 +459,18 @@ describe('Outbox (e2e)', () => {
       await backdate(failing);
       await reservations.expireIfDue(failing);
 
-      const emitAsync = emitter.emitAsync.bind(emitter);
+      const publish = kafka.publish.bind(kafka);
 
-      vi.spyOn(emitter, 'emitAsync').mockImplementation((event, ...values) =>
-        event === DomainEvent.ReservationCreated &&
-        values[0].reservationId === failing
-          ? Promise.reject(new Error('listener down'))
-          : emitAsync(event, ...values),
+      // Kafka refuses the message itself, so it counts; a broker outage would not.
+      vi.spyOn(kafka, 'publish').mockImplementation((topic, message) =>
+        message.key === failing &&
+        message.headers?.['event-type'] === DomainEvent.ReservationCreated
+          ? Promise.reject(
+              new KafkaJSError('Message too large', {
+                code: ErrorCodes.ERR_MSG_SIZE_TOO_LARGE,
+              }),
+            )
+          : publish(topic, message),
       );
 
       expect(await relay.publishBatch()).toBe(1);
@@ -465,7 +479,7 @@ describe('Outbox (e2e)', () => {
           event_type: DomainEvent.ReservationCreated,
           aggregate_id: failing,
           attempts: 1,
-          last_error: 'listener down',
+          last_error: 'Message too large',
           published: false,
           locked: false,
         },
@@ -490,10 +504,10 @@ describe('Outbox (e2e)', () => {
 
       vi.restoreAllMocks();
 
-      const emitted = recordEmissions();
+      const published = recordPublished();
 
       expect(await relay.publishBatch()).toBe(2);
-      expect(emitted).toEqual([
+      expect(published).toEqual([
         `${DomainEvent.ReservationCreated} ${failing}`,
         `${DomainEvent.ReservationExpired} ${failing}`,
       ]);
@@ -511,15 +525,13 @@ describe('Outbox (e2e)', () => {
 
       // The second relay starts mid-batch, after the first one's claim committed:
       // only the lease keeps it off those rows.
-      vi.spyOn(emitter, 'emitAsync').mockImplementation(
-        async (_event, payload: { n: number }) => {
-          seen.push(payload.n);
-          second ??= relay.publishBatch(20);
-          await sleep(10);
+      vi.spyOn(kafka, 'publish').mockImplementation(async (_topic, message) => {
+        const envelope: EventEnvelope = JSON.parse(String(message.value));
 
-          return [];
-        },
-      );
+        seen.push(Number(envelope.payload.n));
+        second ??= relay.publishBatch(20);
+        await sleep(10);
+      });
 
       const first = await relay.publishBatch(20);
 
@@ -557,15 +569,17 @@ describe('Outbox (e2e)', () => {
         "UPDATE outbox SET locked_until = now() + interval '30 seconds'",
       );
 
+      const published = recordPublished();
+
       expect(await relay.publishBatch()).toBe(0);
-      expect(await expiryQueue.getJob(`expire-${id}`)).toBeUndefined();
+      expect(published).toEqual([]);
 
       await dataSource.query(
         "UPDATE outbox SET locked_until = now() - interval '1 second'",
       );
 
       expect(await relay.publishBatch()).toBe(1);
-      expect(await expiryQueue.getJobState(`expire-${id}`)).toBe('delayed');
+      expect(published).toEqual([`${DomainEvent.ReservationCreated} ${id}`]);
     });
 
     it('skips rows past the attempt limit', async () => {
@@ -586,27 +600,6 @@ describe('Outbox (e2e)', () => {
         { attempts: MAX_ATTEMPTS - 1, published: true },
         { attempts: MAX_ATTEMPTS, published: false },
       ]);
-    });
-  });
-
-  describe('idempotent consumers', () => {
-    it('the same event published twice schedules one expiry job', async () => {
-      const id = await reserve(2);
-
-      expect(await relay.publishBatch()).toBe(1);
-
-      // What a relay leaves behind if it publishes and dies before marking.
-      await dataSource.query('UPDATE outbox SET published_at = NULL');
-
-      expect(await relay.publishBatch()).toBe(1);
-
-      // Counted by reservation, not by job id: the effect, not the mechanism.
-      const delayed = await expiryQueue.getDelayed();
-      const forThisReservation = delayed.filter(
-        (job) => job.data.reservationId === id,
-      );
-
-      expect(forThisReservation).toHaveLength(1);
     });
   });
 

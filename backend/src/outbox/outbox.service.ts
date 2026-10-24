@@ -1,10 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import type { EntityManager, Repository } from 'typeorm';
-import type {
-  AggregateType,
-  DomainEventName,
-  DomainEventPayloads,
+import {
+  type AggregateType,
+  type DomainEventName,
+  type DomainEventPayloads,
+  DomainEventVersion,
 } from './domain-events.js';
 import { OutboxEvent } from './outbox-event.entity.js';
 
@@ -32,6 +33,7 @@ export class OutboxService {
       aggregateId: event.aggregateId,
       eventType: event.eventType,
       payload: event.payload,
+      version: DomainEventVersion[event.eventType],
     });
   }
 

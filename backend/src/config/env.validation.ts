@@ -139,6 +139,10 @@ export class EnvironmentVariables {
   @Min(1)
   RATE_LIMIT_AUTH_MAX: number;
 
+  // Comma-separated host:port list.
+  @IsString()
+  @IsNotEmpty()
+  KAFKA_BROKERS: string;
 }
 
 /**

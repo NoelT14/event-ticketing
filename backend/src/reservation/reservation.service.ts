@@ -204,6 +204,8 @@ export class ReservationService {
           paymentId: payment.id,
           reservationId: reservation.id,
           userId,
+          ticketTypeId: reservation.ticketTypeId,
+          quantity: reservation.quantity,
           amountCredits,
         },
       });

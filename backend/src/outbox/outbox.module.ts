@@ -1,6 +1,7 @@
 import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { KafkaModule } from '../kafka/kafka.module.js';
 import { OutboxEvent } from './outbox-event.entity.js';
 import { OUTBOX_QUEUE } from './outbox-queue.js';
 import { OutboxProcessor } from './outbox.processor.js';
@@ -11,6 +12,7 @@ import { OutboxService } from './outbox.service.js';
 @Module({
   imports: [
     TypeOrmModule.forFeature([OutboxEvent]),
+    KafkaModule,
     BullModule.registerQueue({
       name: OUTBOX_QUEUE,
       defaultJobOptions: {

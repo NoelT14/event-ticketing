@@ -11,8 +11,8 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
    database, architecture, and operations tracks). Read the section for the current phase before
    starting it.
 3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
-   and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_7.md` are the completed
-   records. Phase 8 has no doc yet.
+   and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_8.md` are the completed
+   records.
 
 ### Amendments to the spec (agreed 2026-08-29)
 
@@ -553,9 +553,54 @@ Four things worth carrying forward:
   separated by SKIP LOCKED alone; starting the second from inside the first's publishing makes the
   lease the only thing keeping them apart, and only then does removing the lease fail the test.
 
-Deliberately still open: publishing is in-process until Kafka in Phase 8, where `aggregate_id`
-becomes the partition key and consumers leave the process; `LISTEN/NOTIFY` only once the 1 s
-latency is measured as a problem; no alert on rows past the attempt limit until Phase 12; no event
+Deliberately still open: ~~publishing is in-process until Kafka in Phase 8~~ (closed by Phase 8);
+`LISTEN/NOTIFY` only once the 1 s latency is measured as a problem; no alert on rows past the attempt limit until Phase 12; no event
 for a cancellation (the spec lists three); the plan's `processed_events` registry not built,
 because no listener needs it; and a batch of 50 with a 1 s listener timeout can outlive the 30 s
 lease and let another relay republish, which at-least-once allows.
+
+### PHASE 8 — complete (2026-10-24)
+
+Kafka and distributed systems concepts. `docs/PHASE_8.md` holds the code of every file; it was
+written as the full proposal first and regenerated from the source once implemented.
+
+Decided by the owner on 2026-10-24: the `@confluentinc/kafka-javascript` client (librdkafka, with
+prebuilt Windows x64 and Linux arm64 binaries); two consumers, the expiry scheduler and a
+`ticket_type_sales` read model; messages as a JSON envelope validated with class-validator.
+
+Delivered and verified: Kafka 4.3 in KRaft mode in Compose on `127.0.0.1`, topic auto-creation off;
+the relay publishes each outbox row to `reservation-events` (3 partitions, keyed by `aggregate_id`)
+through an idempotent producer with `acks: -1`, as an envelope carrying `eventId`, `eventType` and
+`version`; `outbox.version`, with `PaymentCompleted` v2 adding `ticketTypeId` and `quantity` and v1
+upcast from the reservation; a `KafkaEventConsumer` base with manual commits after handling
+(at-least-once), 3 attempts in place with backoff, and a dead-letter topic carrying the original
+bytes plus `x-original-*`, `x-consumer-group` and `x-error` headers; the expiry listener replaced by
+the `reservation-expiry` group, idempotent through `jobId`; the `ticket-sales` group, idempotent
+through an `inbox` table keyed by `(consumer, event_id)`; and `@nestjs/event-emitter` removed.
+48 unit and 285 e2e tests green, typecheck, lint and build clean, no `test-*` topics left behind,
+the three migrations rolled down and up twice, and every new test seen failing against code broken
+the one way it guards (13 breaks).
+
+Five things worth carrying forward:
+- **A broker outage is not a bad message.** The relay counts an attempt only when Kafka refuses
+  the message itself (`ERR_MSG_SIZE_TOO_LARGE`, `ERR_RECORD_LIST_TOO_LARGE`, `ERR_INVALID_MSG`,
+  `ERR_INVALID_RECORD`); anything else releases the leases and stops the batch, or with a relay
+  run every second an outage would push rows past the 10-attempt limit within seconds. It is
+  classified by `code`, because the client's `retriable` flag is only meaningful for a
+  transactional producer.
+- **Never throw from `eachMessage`.** The client redelivers the message, so a poison message
+  blocks its partition forever. Parsing, validation and the handler all end in either a commit or
+  a dead letter.
+- **The inbox row must share the effect's transaction.** Written before it, a failed effect leaves
+  the event marked handled and it is lost; written after it, a crash in between counts the sale
+  twice. A unique violation on `inbox_pkey` is the duplicate answer.
+- **librdkafka retries a send for five minutes by default** (`message.timeout.ms` 300000), which
+  during an outage would hold the relay's batch ten times past its 30 s lease. It is 10 s here.
+- **Every test app gets its own Kafka namespace** (`test-<uuid>.` on topics and groups). With
+  `fromBeginning`, a shared topic would hand each suite the messages of every earlier run, other
+  suites and the dev server. `test/kafka-global-setup.ts` deletes the `test-*` topics afterwards.
+
+Deliberately still open: the inbox grows without a purge; if Kafka is down at boot the consumers
+stay stopped until a restart, while the producer reconnects on the next publish; nothing reads
+`ticket_type_sales` yet; `health` does not check Kafka; and no module is extracted into a service,
+since the spec asks for that only with a concrete boundary and reason.

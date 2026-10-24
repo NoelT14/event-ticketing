@@ -1,11 +1,15 @@
 import { InjectQueue } from '@nestjs/bullmq';
 import { Injectable } from '@nestjs/common';
-import { OnEvent } from '@nestjs/event-emitter';
 import type { Queue } from 'bullmq';
 import {
-  DomainEvent,
-  type ReservationCreatedPayload,
-} from '../outbox/domain-events.js';
+  type EventEnvelope,
+  unsupportedVersion,
+  validatePayload,
+} from '../kafka/event-envelope.js';
+import { KafkaEventConsumer } from '../kafka/kafka-event-consumer.js';
+import { KafkaService } from '../kafka/kafka.service.js';
+import { DomainEvent } from '../outbox/domain-events.js';
+import { ReservationCreatedV1 } from '../outbox/event-schemas.js';
 import {
   EXPIRE_RESERVATION,
   EXPIRY_PRIORITY,
@@ -15,15 +19,28 @@ import {
 const QUEUE_ADD_TIMEOUT_MS = 1000;
 
 @Injectable()
-export class ReservationExpiryListener {
+export class ReservationExpiryConsumer extends KafkaEventConsumer {
+  protected readonly groupName = 'reservation-expiry';
+
   constructor(
+    kafka: KafkaService,
     @InjectQueue(RESERVATION_QUEUE)
     private readonly expiryQueue: Queue,
-  ) {}
+  ) {
+    super(kafka);
+  }
 
-  // suppressErrors defaults to true, which would mark a failed event as published.
-  @OnEvent(DomainEvent.ReservationCreated, { suppressErrors: false })
-  async scheduleExpiry(payload: ReservationCreatedPayload): Promise<void> {
+  // Idempotent without an inbox: the deterministic jobId refuses a second job for one reservation.
+  async handle(envelope: EventEnvelope): Promise<void> {
+    if (envelope.eventType !== DomainEvent.ReservationCreated) {
+      return;
+    }
+
+    if (envelope.version !== 1) {
+      throw unsupportedVersion(envelope);
+    }
+
+    const payload = validatePayload(envelope, ReservationCreatedV1);
     let timer: NodeJS.Timeout | undefined;
 
     // ioredis holds commands while Redis is down, so add() alone never settles.

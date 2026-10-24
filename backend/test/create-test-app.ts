@@ -1,10 +1,13 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import { ThrottlerStorage } from '@nestjs/throttler';
+import { randomUUID } from 'node:crypto';
 import { AppModule } from '../src/app.module.js';
 import { configureApp } from '../src/app.setup.js';
+import { kafkaConfig } from '../src/config/kafka.config.js';
 import { OutboxScheduler } from '../src/outbox/outbox.scheduler.js';
 import { ReservationExpiryScheduler } from '../src/reservation/reservation-expiry.scheduler.js';
+import { TEST_NAMESPACE_PREFIX } from './support/kafka.js';
 
 export interface TestAppOptions {
   // Keep the real Redis-backed limiter. Only the rate-limit suite wants it.
@@ -30,7 +33,7 @@ const unlimitedStorage: ThrottlerStorage = {
  * exercise the actual global prefix, body limits, pipe and filter rather than a
  * differently-configured stand-in.
  *
- * Requires the development Postgres and Redis to be running:
+ * Requires the development Postgres, Redis and Kafka to be running:
  * `docker compose up -d` from the repository root. Phase 9 replaces that with
  * Testcontainers.
  */
@@ -38,6 +41,14 @@ export async function createTestApp(
   options: TestAppOptions = {},
 ): Promise<NestExpressApplication> {
   const builder = Test.createTestingModule({ imports: [AppModule] });
+
+  // Its own topics and groups: no message from another suite, the dev server or an earlier run.
+  builder.overrideProvider(kafkaConfig.KEY).useFactory({
+    factory: () => ({
+      ...kafkaConfig(),
+      namespace: `${TEST_NAMESPACE_PREFIX}${randomUUID()}.`,
+    }),
+  });
 
   if (options.sweep !== true) {
     builder.overrideProvider(ReservationExpiryScheduler).useValue({});
