@@ -82,7 +82,7 @@ describe('Cache (e2e)', () => {
 
   beforeEach(async () => {
     await dataSource.query(
-      'TRUNCATE TABLE payments, reservations, ticket_types, events, users, organizations CASCADE',
+      'TRUNCATE TABLE outbox, payments, reservations, ticket_types, events, users, organizations CASCADE',
     );
     await redis.flushdb();
 

@@ -23,7 +23,7 @@ import { RateLimitModule } from './rate-limit/rate-limit.module.js';
 import { STRICT_RATE_LIMIT } from './rate-limit/strict-rate-limit.decorator.js';
 import { RedisThrottlerStorage } from './rate-limit/redis-throttler.storage.js';
 import { QueueModule } from './queue/queue.module.js';
-
+import { EventEmitterModule } from '@nestjs/event-emitter';
 
 @Module({
   imports: [
@@ -71,6 +71,7 @@ import { QueueModule } from './queue/queue.module.js';
       }),
     }),
     QueueModule,
+    EventEmitterModule.forRoot(),
     DatabaseModule,
     HealthModule,
     // UsersModule arrives through AuthModule

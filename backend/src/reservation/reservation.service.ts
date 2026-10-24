@@ -10,23 +10,17 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository, LessThanOrEqual } from 'typeorm';
 import { appConfig } from '../config/app.config.js';
 import { EventStatus } from '../event/events-status.js';
+import { DomainEvent } from '../outbox/domain-events.js';
+import { OutboxService } from '../outbox/outbox.service.js';
 import { Payment } from '../payment/payment.entity.js';
 import { TicketType } from '../ticket-type/ticket-type.entity.js';
 import { User } from '../users/user.entity.js';
 import type { CreateReservationDto } from './dto/reservation.dto.js';
 import { Reservation } from './reservation.entity.js';
 import { ReservationStatus } from './reservation-status.js';
-import {
-  EXPIRE_RESERVATION,
-  EXPIRY_PRIORITY,
-  RESERVATION_QUEUE,
-} from './reservation-queue.js';
-import { InjectQueue } from '@nestjs/bullmq';
-import type { Queue } from 'bullmq';
 
 const RESERVATION_NOT_FOUND = 'Reservation not found';
 const TICKET_TYPE_NOT_FOUND = 'Ticket type not found';
-const QUEUE_ADD_TIMEOUT_MS = 1000;
 
 @Injectable()
 export class ReservationService {
@@ -38,15 +32,14 @@ export class ReservationService {
     private readonly dataSource: DataSource,
     @Inject(appConfig.KEY)
     private readonly appConfiguration: ConfigType<typeof appConfig>,
-    @InjectQueue(RESERVATION_QUEUE)
-    private readonly expiryQueue: Queue,
+    private readonly outbox: OutboxService,
   ) {}
 
   async createForCaller(
     userId: string,
     dto: CreateReservationDto,
   ): Promise<Reservation> {
-    const reservation = await this.dataSource.transaction(async (manager) => {
+    return this.dataSource.transaction(async (manager) => {
       const ticketType = await manager.findOne(TicketType, {
         where: {
           id: dto.ticketTypeId,
@@ -73,7 +66,7 @@ export class ReservationService {
         throw new ConflictException('Not enough tickets left');
       }
 
-      return manager.save(
+      const reservation = await manager.save(
         manager.create(Reservation, {
           userId,
           ticketTypeId: ticketType.id,
@@ -85,19 +78,23 @@ export class ReservationService {
           ),
         }),
       );
+
+      // Same transaction: one commit decides the reservation and its event.
+      await this.outbox.record(manager, {
+        aggregateType: 'reservation',
+        aggregateId: reservation.id,
+        eventType: DomainEvent.ReservationCreated,
+        payload: {
+          reservationId: reservation.id,
+          ticketTypeId: reservation.ticketTypeId,
+          userId: reservation.userId,
+          quantity: reservation.quantity,
+          expiresAt: reservation.expiresAt.toISOString(),
+        },
+      });
+
+      return reservation;
     });
-
-    try {
-      await this.scheduleExpiry(reservation);
-    } catch (error: unknown) {
-      // Already committed: a 500 here invites a retry that holds a second batch.
-      this.logger.error(
-        `Expiry job not queued for reservation ${reservation.id}; the sweep will release it`,
-        error instanceof Error ? error.stack : String(error),
-      );
-    }
-
-    return reservation;
   }
 
   async listForCaller(
@@ -197,40 +194,22 @@ export class ReservationService {
 
       reservation.status = ReservationStatus.Confirmed;
 
-      return { reservation: await manager.save(reservation), payment };
+      const confirmed = await manager.save(reservation);
+
+      await this.outbox.record(manager, {
+        aggregateType: 'reservation',
+        aggregateId: reservation.id,
+        eventType: DomainEvent.PaymentCompleted,
+        payload: {
+          paymentId: payment.id,
+          reservationId: reservation.id,
+          userId,
+          amountCredits,
+        },
+      });
+
+      return { reservation: confirmed, payment };
     });
-  }
-
-  private async scheduleExpiry(reservation: Reservation): Promise<void> {
-    let timer: NodeJS.Timeout | undefined;
-
-    // ioredis holds commands while Redis is down, so add() alone never settles.
-    const timedOut = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(
-        () =>
-          reject(
-            new Error(`queue.add timed out after ${QUEUE_ADD_TIMEOUT_MS} ms`),
-          ),
-        QUEUE_ADD_TIMEOUT_MS,
-      );
-    });
-
-    try {
-      await Promise.race([
-        this.expiryQueue.add(
-          EXPIRE_RESERVATION,
-          { reservationId: reservation.id },
-          {
-            jobId: `expire-${reservation.id}`,
-            delay: Math.max(0, reservation.expiresAt.getTime() - Date.now()),
-            priority: EXPIRY_PRIORITY,
-          },
-        ),
-        timedOut,
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
   }
 
   async expireIfDue(id: string): Promise<boolean> {
@@ -262,6 +241,17 @@ export class ReservationService {
         'quantityAvailable',
         reservation.quantity,
       );
+
+      await this.outbox.record(manager, {
+        aggregateType: 'reservation',
+        aggregateId: reservation.id,
+        eventType: DomainEvent.ReservationExpired,
+        payload: {
+          reservationId: reservation.id,
+          ticketTypeId: reservation.ticketTypeId,
+          quantity: reservation.quantity,
+        },
+      });
 
       return true;
     });

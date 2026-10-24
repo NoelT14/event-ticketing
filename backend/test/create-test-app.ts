@@ -3,12 +3,15 @@ import { Test } from '@nestjs/testing';
 import { ThrottlerStorage } from '@nestjs/throttler';
 import { AppModule } from '../src/app.module.js';
 import { configureApp } from '../src/app.setup.js';
+import { OutboxScheduler } from '../src/outbox/outbox.scheduler.js';
 import { ReservationExpiryScheduler } from '../src/reservation/reservation-expiry.scheduler.js';
 
 export interface TestAppOptions {
   // Keep the real Redis-backed limiter. Only the rate-limit suite wants it.
   rateLimit?: boolean;
   sweep?: boolean;
+  // Off by default: suites call OutboxRelay.publishBatch() themselves.
+  relay?: boolean;
 }
 
 // Never blocks, so a suite's own traffic cannot trip the limiter.
@@ -38,6 +41,10 @@ export async function createTestApp(
 
   if (options.sweep !== true) {
     builder.overrideProvider(ReservationExpiryScheduler).useValue({});
+  }
+
+  if (options.relay !== true) {
+    builder.overrideProvider(OutboxScheduler).useValue({});
   }
 
   if (options.rateLimit !== true) {

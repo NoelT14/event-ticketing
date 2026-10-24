@@ -3,6 +3,8 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { Queue } from 'bullmq';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
+import { OUTBOX_QUEUE, PUBLISH_OUTBOX } from '../src/outbox/outbox-queue.js';
+import { OutboxRelay } from '../src/outbox/outbox.relay.js';
 import {
   EXPIRE_RESERVATION,
   EXPIRY_PRIORITY,
@@ -26,12 +28,13 @@ interface Account {
   token: string;
 }
 
-// Truncates payments, reservations, ticket_types, events, users, organizations.
+// Truncates outbox, payments, reservations, ticket_types, events, users, organizations.
 describe('Reservation expiry (e2e)', () => {
   let app: NestExpressApplication;
   let dataSource: DataSource;
   let reservations: ReservationService;
   let queue: Queue;
+  let relay: OutboxRelay;
 
   let admin: Account;
   let buyer: Account;
@@ -102,8 +105,10 @@ describe('Reservation expiry (e2e)', () => {
     return response.body.id;
   }
 
-  // Runs the job POST /reservations queued now, instead of after the TTL.
+  // Publishes ReservationCreated, then runs the job its listener queued, instead of after the TTL.
   async function promoteExpiry(id: string): Promise<void> {
+    await relay.publishBatch();
+
     const job = await queue.getJob(`expire-${id}`);
 
     if (job === undefined) {
@@ -155,6 +160,17 @@ describe('Reservation expiry (e2e)', () => {
     return rows[0]?.status;
   }
 
+  async function outboxOf(
+    id: string,
+  ): Promise<
+    { attempts: number; last_error: string | null; published_at: Date | null }[]
+  > {
+    return dataSource.query(
+      'SELECT attempts, last_error, published_at FROM outbox WHERE aggregate_id = $1',
+      [id],
+    );
+  }
+
   async function waitUntil(
     check: () => Promise<boolean>,
     timeoutMs = 5000,
@@ -178,12 +194,16 @@ describe('Reservation expiry (e2e)', () => {
     dataSource = app.get(DataSource);
     reservations = app.get(ReservationService);
     queue = app.get<Queue>(getQueueToken(RESERVATION_QUEUE));
+    relay = app.get(OutboxRelay);
   }
 
   beforeAll(async () => {
     await boot();
-    // sweep: false stops this app registering one; it cannot stop a dev boot's.
+    // sweep: false and relay: false stop this app registering them; they cannot stop a dev boot's.
     await queue.removeJobScheduler(SWEEP_EXPIRED);
+    await app
+      .get<Queue>(getQueueToken(OUTBOX_QUEUE))
+      .removeJobScheduler(PUBLISH_OUTBOX);
   });
 
   afterEach(() => {
@@ -201,7 +221,7 @@ describe('Reservation expiry (e2e)', () => {
     await queue.drain(true);
 
     await dataSource.query(
-      'TRUNCATE TABLE payments, reservations, ticket_types, events, users, organizations CASCADE',
+      'TRUNCATE TABLE outbox, payments, reservations, ticket_types, events, users, organizations CASCADE',
     );
 
     admin = await registerAndLogin('admin@example.com', 'ADMIN');
@@ -451,26 +471,22 @@ describe('Reservation expiry (e2e)', () => {
   });
 
   describe('the queued job', () => {
-    it('is scheduled by POST /reservations, delayed until expiry', async () => {
+    // The Phase 6 gap, closed: the request writes the event, never Redis.
+    it('is scheduled by the relay, not by POST /reservations', async () => {
       const id = await reserve(2);
 
-      const job = await queue.getJob(`expire-${id}`);
+      expect(await queue.getJob(`expire-${id}`)).toBeUndefined();
 
-      expect(job).toBeDefined();
+      expect(await relay.publishBatch()).toBe(1);
       expect(await queue.getJobState(`expire-${id}`)).toBe('delayed');
     });
 
-    // End to end through BullMQ: promote the real job the producer created and
-    // let the worker do the rest.
+    // End to end: the relay publishes, the listener queues, the worker expires.
     it('expires the reservation once the worker runs it', async () => {
       const id = await reserve(3);
 
       await backdate(id);
-
-      const job = await queue.getJob(`expire-${id}`);
-
-      expect(job).toBeDefined();
-      await job?.promote();
+      await promoteExpiry(id);
 
       const expired = await waitUntil(
         async () => (await statusOf(id)) === 'EXPIRED',
@@ -480,10 +496,11 @@ describe('Reservation expiry (e2e)', () => {
       expect(await availableOf(tier)).toBe(100);
     });
 
-    // A retried POST must not be able to queue a second expiry for one row.
+    // A republished event must not be able to queue a second expiry for one row.
     it('refuses a second job under the same deterministic id', async () => {
       const id = await reserve(1);
 
+      await relay.publishBatch();
       await queue.add(
         'expire-reservation',
         { reservationId: id },
@@ -498,28 +515,46 @@ describe('Reservation expiry (e2e)', () => {
       expect(mine).toHaveLength(1);
     });
 
-    it('still creates the reservation when the job cannot be queued', async () => {
+    // Also proves suppressErrors: false, or the failure would be marked published.
+    it('keeps the event in the outbox when the job cannot be queued', async () => {
+      const id = await reserve(2);
+
       vi.spyOn(queue, 'add').mockRejectedValue(
         new Error('Connection is closed.'),
       );
 
-      const id = await reserve(2);
+      expect(await relay.publishBatch()).toBe(0);
+      expect(await outboxOf(id)).toEqual([
+        {
+          attempts: 1,
+          last_error: 'Connection is closed.',
+          published_at: null,
+        },
+      ]);
 
-      expect(await statusOf(id)).toBe('PENDING');
-      expect(await queue.getJob(`expire-${id}`)).toBeUndefined();
+      vi.restoreAllMocks();
+
+      expect(await relay.publishBatch()).toBe(1);
+      expect(await queue.getJobState(`expire-${id}`)).toBe('delayed');
     });
 
     // Measured with Redis down: queue.add was still pending after 10 s.
-    it('does not wait on a queue.add that never settles', async () => {
+    it('does not let a queue.add that never settles hold the relay', async () => {
+      const id = await reserve(2);
+
       vi.spyOn(queue, 'add').mockReturnValue(
         new Promise<never>(() => undefined),
       );
 
       const started = Date.now();
-      const id = await reserve(2);
 
+      expect(await relay.publishBatch()).toBe(0);
       expect(Date.now() - started).toBeLessThan(3000);
-      expect(await statusOf(id)).toBe('PENDING');
+
+      const [row] = await outboxOf(id);
+
+      expect(row?.attempts).toBe(1);
+      expect(row?.last_error).toContain('timed out');
     });
   });
 

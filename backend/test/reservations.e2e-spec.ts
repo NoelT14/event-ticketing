@@ -15,7 +15,7 @@ interface Account {
   token: string;
 }
 
-// Truncates payments, reservations, ticket_types, events, users, organizations.
+// Truncates outbox, payments, reservations, ticket_types, events, users, organizations.
 describe('Reservations (e2e)', () => {
   let app: NestExpressApplication;
   let dataSource: DataSource;
@@ -135,7 +135,7 @@ describe('Reservations (e2e)', () => {
 
   beforeEach(async () => {
     await dataSource.query(
-      'TRUNCATE TABLE payments, reservations, ticket_types, events, users, organizations CASCADE',
+      'TRUNCATE TABLE outbox, payments, reservations, ticket_types, events, users, organizations CASCADE',
     );
 
     admin = await registerAndLogin('admin@example.com', 'ADMIN');

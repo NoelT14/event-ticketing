@@ -133,7 +133,7 @@ describe('Concurrency baseline (e2e)', () => {
 
   beforeEach(async () => {
     await dataSource.query(
-      'TRUNCATE TABLE payments, reservations, ticket_types, events, users, organizations CASCADE',
+      'TRUNCATE TABLE outbox, payments, reservations, ticket_types, events, users, organizations CASCADE',
     );
 
     const admin = await registerAndLogin('admin@example.com', 'ADMIN');

@@ -11,9 +11,8 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
    database, architecture, and operations tracks). Read the section for the current phase before
    starting it.
 3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
-   and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_6.md` are the completed
-   records. `docs/PHASE_7.md` is written but **not started**: treat it as a plan until the code
-   exists.
+   and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_7.md` are the completed
+   records. Phase 8 has no doc yet.
 
 ### Amendments to the spec (agreed 2026-08-29)
 
@@ -513,3 +512,50 @@ Five things worth carrying forward:
 Deliberately still open: the gap between the commit and `queue.add` stays, covered by the sweep,
 until the Phase 7 outbox; and during a Redis outage each new reservation leaves a command in
 ioredis's offline queue until its retries run out.
+
+### PHASE 7 — complete (2026-10-24)
+
+Events and the transactional outbox. `docs/PHASE_7.md` holds the code of every file; the plan with
+the reasoning is `git show 96da660:backend/docs/PHASE_7.md`.
+
+Delivered and verified: `ReservationCreated`, `ReservationExpired` and `PaymentCompleted` written
+to an `outbox` table in the same transaction as the state change they record; a relay, run every
+second by a BullMQ job scheduler, that claims a batch in a short transaction (`FOR UPDATE SKIP
+LOCKED` plus a 30 s lease in `locked_until`), publishes outside any transaction through
+`@nestjs/event-emitter`, then marks each row published or records the attempt and error; order by
+an identity `position`; a failed event holding back the later events of its aggregate; rows past 10
+attempts kept for diagnosis; an hourly purge of rows published more than 7 days ago; and a partial
+index on unpublished rows. Expiry scheduling moved from `ReservationService` into a
+`ReservationCreated` listener, so `POST /reservations` no longer touches Redis and **the Phase 6 gap
+between the commit and `queue.add` is closed**. 48 unit and 272 e2e tests green, typecheck, lint and build
+clean, the migration rolled down and up twice, and every new test seen failing against code broken
+the one way it guards.
+
+Four things worth carrying forward:
+- **`@OnEvent` defaults to `suppressErrors: true`.** A throwing listener is logged and swallowed,
+  `emitAsync` resolves, and the relay would mark a failed event published: silent loss, the exact
+  thing the outbox exists to prevent. Every listener the relay depends on sets
+  `suppressErrors: false`.
+- **The plan's relay held its transaction while publishing**, but publishing runs listeners and the
+  expiry listener calls Redis, which the locked rule forbids inside a transaction. Decided by the
+  owner on 2026-10-21: claim with a lease in a short transaction, publish outside it. SKIP LOCKED
+  only separates claims that overlap in time; the lease is what keeps a second relay off rows whose
+  claim already committed.
+- **Never order events by a wall clock.** `created_at` is the transaction start on the database
+  server's clock. Two tests failed about once in seven runs and never alone, and both failures fit
+  only one thing: a `ReservationExpired` sorted ahead of its own `ReservationCreated`, written about
+  50 ms earlier, which means the server clock stepped backwards. Docker's WSL2 VM is known to drift
+  and resync; a probe on a freshly restarted VM saw no step, so the cause is inferred, not caught.
+  Ordering is now by an identity column (owner's decision, 2026-10-24), `orders by insertion, not
+  by the clock` simulates the step, and tests assert emission order with a spy, never by sorting on
+  timestamps.
+- **A test that can pass by luck must be made deterministic.** Two relays started together are
+  separated by SKIP LOCKED alone; starting the second from inside the first's publishing makes the
+  lease the only thing keeping them apart, and only then does removing the lease fail the test.
+
+Deliberately still open: publishing is in-process until Kafka in Phase 8, where `aggregate_id`
+becomes the partition key and consumers leave the process; `LISTEN/NOTIFY` only once the 1 s
+latency is measured as a problem; no alert on rows past the attempt limit until Phase 12; no event
+for a cancellation (the spec lists three); the plan's `processed_events` registry not built,
+because no listener needs it; and a batch of 50 with a 1 s listener timeout can outlive the 30 s
+lease and let another relay republish, which at-least-once allows.
