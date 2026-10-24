@@ -25,6 +25,7 @@ import { RedisThrottlerStorage } from './rate-limit/redis-throttler.storage.js';
 import { QueueModule } from './queue/queue.module.js';
 import { kafkaConfig } from './config/kafka.config.js';
 import { SalesModule } from './sales/sales.module.js';
+import { mailConfig } from './config/mail.config.js';
 
 @Module({
   imports: [
@@ -38,7 +39,14 @@ import { SalesModule } from './sales/sales.module.js';
       // its variables injected and reads no file at all.
       envFilePath: '../.env',
 
-      load: [appConfig, databaseConfig, authConfig, redisConfig, kafkaConfig],
+      load: [
+        appConfig,
+        databaseConfig,
+        authConfig,
+        redisConfig,
+        kafkaConfig,
+        mailConfig,
+      ],
       validate: validateEnv,
     }),
     RedisModule,

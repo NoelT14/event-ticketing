@@ -14,7 +14,8 @@ export default defineConfig({
       // request to permit. CORS only ever relaxes the browser's same-origin
       // policy, so adding it here would loosen security for no benefit.
       '/api': {
-        target: 'http://localhost:3000',
+        // The browser tests point this at a backend of their own.
+        target: process.env.API_TARGET ?? 'http://localhost:3000',
       },
     },
   },

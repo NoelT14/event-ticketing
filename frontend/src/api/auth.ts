@@ -24,3 +24,11 @@ export function logout(): Promise<void> {
 export function fetchMe(signal?: AbortSignal): Promise<UserResponse> {
   return apiGet<UserResponse>('/auth/me', { signal });
 }
+
+export function requestPasswordReset(email: string): Promise<void> {
+  return apiPost<void>('/auth/password-reset', { body: { email }, retryOnUnauthorized: false });
+}
+
+export function confirmPasswordReset(token: string, password: string): Promise<void> {
+  return apiPost<void>('/auth/password-reset/confirm', { body: { token, password }, retryOnUnauthorized: false });
+}

@@ -12,7 +12,8 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
    starting it.
 3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
    and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_8.md` are the completed
-   records.
+   records. `docs/PASSWORD_RESET.md`, `docs/SALES_VIEW.md` and `docs/BROWSER_TESTS.md` record the
+   work done after Phase 8.
 
 ### Amendments to the spec (agreed 2026-08-29)
 
@@ -62,7 +63,8 @@ document, leaving the reasoning and what verified it, so the doc cannot drift fr
 ## Environment rules
 
 - Backend and frontend run locally (`npm run start:dev`, `npm run dev`). Docker runs only
-  infrastructure: PostgreSQL now, Redis from Phase 5.
+  infrastructure: PostgreSQL, Redis (Phase 5), Kafka (Phase 8) and Mailpit, which catches every
+  email in development.
 - No Dockerfiles for the apps before Phase 10. No Nginx before Phase 11. No Kafka before Phase 8.
 - Host is Windows 10 with PowerShell. Docker Desktop with the WSL2 backend. LF line endings are
   enforced by `.gitattributes`. Prefer packages with prebuilt Windows binaries.
@@ -228,6 +230,9 @@ No circular module imports; if one appears, the boundary is wrong.
 - Testcontainers (real PostgreSQL) introduced at the first test that needs the database, at the
   latest in Phase 4. Migrations are applied programmatically with `knex.migrate.latest()`.
 - Supertest e2e for auth flows in Phase 1 or 2. Phase 9 hardens and widens coverage.
+- Browser tests: Playwright in `frontend/e2e/`, run with `npm run test:browser` from `frontend/`.
+  They start their own backend (port 3100) and Vite (5174), seed an admin of their own, and use the
+  dev database without truncating it. Never run them together with `test:e2e`.
 
 ## Design-ahead decisions (planned now, built at the named phase)
 
@@ -477,8 +482,9 @@ them from the Redis packages.
 
 Background jobs. `docs/PHASE_6.md` holds the code of every file; the version with the reasoning,
 findings and broken-code proofs is `git show 63fedbc:backend/docs/PHASE_6.md`. Slice 6
-(emails) is **left open** by the owner: not refused, revisited once there is a free provider
-(Phase 12 at the earliest), with password reset as an auth feature of its own.
+(emails): **password reset was built on 2026-10-24** as an auth feature of its own, with Mailpit in
+development (`docs/PASSWORD_RESET.md`). Verification and notification emails stay open until they
+have a business reason, and a real provider comes at Phase 12.
 
 Delivered and verified: a delayed BullMQ job per reservation (`jobId: expire-<uuid>`, priority 1)
 queued after the commit; `expireIfDue`, idempotent by state through one guarded
@@ -554,7 +560,8 @@ Four things worth carrying forward:
   lease the only thing keeping them apart, and only then does removing the lease fail the test.
 
 Deliberately still open: ~~publishing is in-process until Kafka in Phase 8~~ (closed by Phase 8);
-`LISTEN/NOTIFY` only once the 1 s latency is measured as a problem; no alert on rows past the attempt limit until Phase 12; no event
+`LISTEN/NOTIFY` only once the 1 s latency is measured as a problem; no alert on rows past the
+attempt limit until Phase 12; no event
 for a cancellation (the spec lists three); the plan's `processed_events` registry not built,
 because no listener needs it; and a batch of 50 with a 1 s listener timeout can outlive the 30 s
 lease and let another relay republish, which at-least-once allows.
@@ -601,6 +608,40 @@ Five things worth carrying forward:
   suites and the dev server. `test/kafka-global-setup.ts` deletes the `test-*` topics afterwards.
 
 Deliberately still open: the inbox grows without a purge; if Kafka is down at boot the consumers
-stay stopped until a restart, while the producer reconnects on the next publish; nothing reads
-`ticket_type_sales` yet; `health` does not check Kafka; and no module is extracted into a service,
-since the spec asks for that only with a concrete boundary and reason.
+stay stopped until a restart, while the producer reconnects on the next publish; ~~nothing reads
+`ticket_type_sales` yet~~ (closed by the sales view); `health` does not check Kafka; and no module
+is extracted into a service, since the spec asks for that only with a concrete boundary and reason.
+
+### After Phase 8 — password reset, sales view, browser tests (2026-10-24)
+
+Approved by the owner on 2026-10-24. `docs/PASSWORD_RESET.md`, `docs/SALES_VIEW.md` and
+`docs/BROWSER_TESTS.md` hold the code of every file.
+
+Delivered and verified: **password reset** (the request only queues the address and answers 202
+for every address; the worker issues a 32-byte token stored as SHA-256, 30 minutes, newest link
+only, one email per address per minute; confirming is one conditional `UPDATE ... RETURNING` that
+also revokes every refresh token; links in the fragment, built from `FRONTEND_URL`; nodemailer
+10.1.7 to Mailpit); a **sales view** (`GET /events/:eventId/sales` for organizers and admins,
+scoped inside the query, read from `ticket_type_sales`, shown on the venue event page); and
+**browser tests** (Playwright, 10 tests over sign-in, holding and paying, cancelling, password
+reset and sales). 48 unit and 308 e2e tests green, 10 browser tests green twice, typecheck, lint
+and build clean in both apps, and every new test seen failing against code broken the one way it
+guards (12 breaks for reset, 4 for sales, 3 in the browser).
+
+Five things worth carrying forward:
+- **The `.env` admin and the e2e suites share `admin@example.com`.** After a `test:e2e` run,
+  `seed:admin` only re-promotes that account and keeps the test password, so the `.env` password
+  stops working. The browser tests seed `browser-admin@example.com` instead.
+- **A `null` wildcard in a scoped query is a trap.** `$2 IS NULL OR organization_id = $2`, with
+  `null` meaning "admin", would also hand every event to a caller who has no organization. An
+  explicit `isAdmin` flag makes that caller match nothing.
+- **Links in emails come from configuration, never from the request.** The browser tests' frontend
+  on port 5174 got links to 5173 until its backend was started with its own `FRONTEND_URL`.
+- **Check `npm audit` on a pinned version, not only its age.** nodemailer 10.1.0, two weeks old,
+  had three advisories in the address parser that reads the `to` field; 10.1.7 has none.
+- **Kafka down at boot delays the API by about three minutes** (measured: serving after 176 s).
+  Each consumer spends about 80 s failing to connect, one after another, before Nest listens.
+
+Deliberately still open: the Kafka boot delay above; `npm audit` in `frontend/` reports two high
+advisories that predate this work (`vite` 8.2.x and `source-map-js`); verification and
+notification emails; and demo data in the dev database is wiped by every `test:e2e` run.

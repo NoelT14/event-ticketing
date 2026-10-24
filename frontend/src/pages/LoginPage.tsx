@@ -76,6 +76,8 @@ export function LoginPage() {
           <Link to="/register" state={location.state}>
             Create an account
           </Link>
+          {' · '}
+          <Link to="/forgot-password">Forgot your password?</Link>
         </>
       }
     >

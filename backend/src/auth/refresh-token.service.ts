@@ -1,9 +1,10 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, type EntityManager, IsNull } from 'typeorm';
 import { authConfig } from '../config/auth.config.js';
+import { generateOpaqueToken, hashOpaqueToken } from './opaque-token.js';
 import { RefreshToken } from './refresh-token.entity.js';
 
 export interface IssuedRefreshToken {
@@ -15,11 +16,6 @@ export type RotationOutcome =
   | { kind: 'rotated'; userId: string; refreshToken: IssuedRefreshToken }
   | { kind: 'invalid' }
   | { kind: 'reuse' };
-
-// SHA-256, not argon2: this is 256 bits of entropy, not a guessable password.
-function hashToken(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
 
 @Injectable()
 export class RefreshTokenService {
@@ -35,7 +31,7 @@ export class RefreshTokenService {
   }
 
   async rotate(presented: string): Promise<RotationOutcome> {
-    const tokenHash = hashToken(presented);
+    const tokenHash = hashOpaqueToken(presented);
 
     return this.dataSource.transaction<RotationOutcome>(async (manager) => {
       const repository = manager.getRepository(RefreshToken);
@@ -81,7 +77,7 @@ export class RefreshTokenService {
     const repository = this.dataSource.getRepository(RefreshToken);
 
     const existing = await repository.findOne({
-      where: { tokenHash: hashToken(presented) },
+      where: { tokenHash: hashOpaqueToken(presented) },
     });
 
     if (existing === null) {
@@ -94,12 +90,18 @@ export class RefreshTokenService {
     );
   }
 
+  async revokeAllForUser(manager: EntityManager, userId: string): Promise<void> {
+    await manager
+      .getRepository(RefreshToken)
+      .update({ userId, revokedAt: IsNull() }, { revokedAt: new Date() });
+  }
+
   private async create(
     manager: EntityManager,
     userId: string,
     familyId: string,
   ): Promise<IssuedRefreshToken> {
-    const value = randomBytes(32).toString('base64url');
+    const value = generateOpaqueToken();
     const expiresAt = new Date(
       Date.now() + this.auth.refreshTtlDays * 24 * 60 * 60 * 1000,
     );
@@ -107,7 +109,7 @@ export class RefreshTokenService {
     await manager.getRepository(RefreshToken).insert({
       userId,
       familyId,
-      tokenHash: hashToken(value),
+      tokenHash: hashOpaqueToken(value),
       expiresAt,
     });
 

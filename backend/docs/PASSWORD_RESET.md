@@ -1,6 +1,6 @@
 # Reset-i i fjalëkalimit me email (Faza 6, slice 6)
 
-**Propozim, ende pa u zbatuar.** Kodi i plotë i çdo fajli, i ekzekutuar dhe i provuar në një kopje të repos me databazën e vet (2026-10-24). Pret rishikimin e pronarit. Shënimet janë në fund.
+Kodi i çdo fajli, siç është në burim (2026-10-24). U zbatua po atë ditë, pasi pronari miratoi propozimin.
 
 ## 1. `backend/package.json`, varësitë e shtuara
 
@@ -2369,9 +2369,8 @@ export const router = createBrowserRouter([
 - **nodemailer 10.1.7:** pa varësi, me tipet e veta. 10.1.0, versioni që kishte dy javë, ka tri këshilla mesatare sigurie në `addressparser` (GHSA-8c8m-p3m8-cjg8, GHSA-m943-m63m-w62w, GHSA-85x2-q946-cp5h), të rregulluara pas 10.1.3; `npm audit` për 10.1.7 jep 0. Afatet SMTP janë 10 s; parazgjedhjet janë 2 minuta për lidhjen, 30 s për përshëndetjen dhe 10 minuta për një socket të heshtur.
 - **Mailpit v1.31.4:** amd64 dhe arm64, me healthcheck `/mailpit readyz` në imazh. Email-et nuk ruhen në volum, sepse në zhvillim janë të përkohshme. Faqja: http://localhost:8025.
 - **Pastrimi:** puna orare `purge-expired-tokens` tani fshin edhe link-et e skaduara.
-- **Provuar në kopjen e repos:** typecheck, typecheck:db, lint dhe build në backend dhe frontend; 48 teste unit; 300 e2e në 22 fajle (15 të reja); migrimi poshtë dhe lart dy herë. Secili test i ri u pa duke dështuar kundër kodit të prishur në mënyrën që ruan (12 prishje).
-- **Frontend-i, me dorë në Chrome (2026-10-24):** nëpërmjet `playwright-core` jashtë projektit, kundër backend-it dhe Vite-s së kopjes, me email-in e vërtetë në Mailpit. 15 kontrolle kaluan: link-u te faqja e hyrjes, e njëjta fjali për një adresë të panjohur, token-i i hequr nga adresa, gabimi i fushës për një fjalëkalim të shkurtër, njoftimi pas reset-it, fjalëkalimi i vjetër i refuzuar dhe i riu që hyn, link-u i përdorur dhe faqja pa token me mesazhin e link-ut të vdekur, dhe një tab i hyrë që del jashtë pas reset-it. Asnjë gabim JavaScript.
-- **Nuk provohet:** barazia e kohës nuk matet, vjen nga dizajni (i njëjti kod për çdo adresë); frontend-i nuk ka teste të automatizuara; `@StrictRateLimit()` mbi të dy rrugët provohet vetëm te `rate-limit` e2e, për login-in.
+- **Provuar:** typecheck, typecheck:db, lint dhe build në backend dhe frontend; 48 teste unit; 308 e2e në 23 fajle, nga të cilat 15 për reset-in; migrimi poshtë dhe lart dy herë në repo. Para zbatimit, në një kopje të repos, secili test i ri u pa duke dështuar kundër kodit të prishur në mënyrën që ruan (12 prishje). Rrjedha në shfletues provohet nga `frontend/e2e/password-reset.spec.ts` (4 teste, shih `BROWSER_TESTS.md`).
+- **Nuk provohet:** barazia e kohës nuk matet, vjen nga dizajni (i njëjti kod për çdo adresë); `@StrictRateLimit()` mbi të dy rrugët provohet vetëm te `rate-limit` e2e, për login-in.
 - **Për Fazën 12:** ofruesi i vërtetë kërkon kredenciale SMTP dhe TLS (`SMTP_USER`, `SMTP_PASSWORD`, `requireTLS`), një domen dërguesi të verifikuar (SPF, DKIM), dhe `FRONTEND_URL` bëhet domeni publik.
 - **Ende e hapur:** rezultati i punës (`{ sent: false }`) tregon në Redis për 1 orë nëse një adresë ka llogari, dhe një punë e dështuar e mban adresën 24 orë; Redis-i është i brendshëm, por kjo duhet ditur. Token-i i aksesit mbetet i vlefshëm deri në 15 minuta pas reset-it, si te Faza 1.
-- **Zbatimi pas miratimit:** `npm install nodemailer@10.1.7`; vlerat e reja në `.env`; `docker compose up -d mailpit`; fajlet si më sipër; `npm run db:up`; pastaj typecheck, lint dhe testet.
+- **Pse `FRONTEND_URL` është konfigurim:** testet e shfletuesit kanë frontend-in e tyre në portin 5174, dhe link-u i parë në email-in e tyre çonte te 5173. Backend-i i testeve tani nis me `FRONTEND_URL` të vetin.

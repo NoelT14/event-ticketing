@@ -14,10 +14,13 @@ import type { IssuedAccessToken } from './access-token.service.js';
 import { AuthService } from './auth.service.js';
 import { CurrentUserId } from './current-user-id.decorator.js';
 import { StrictRateLimit } from '../rate-limit/strict-rate-limit.decorator.js';
+import { ConfirmPasswordResetDto } from './dto/confirm-password-reset.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
+import { RequestPasswordResetDto } from './dto/request-password-reset.dto.js';
 import type { UserResponse } from './dto/user.response.js';
 import { JwtAuthGuard } from './jwt-auth.guard.js';
+import { PasswordResetService } from './password-reset.service.js';
 import {
   clearRefreshCookie,
   readRefreshCookie,
@@ -26,7 +29,10 @@ import {
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) { }
+  constructor(
+    private readonly authService: AuthService,
+    private readonly passwordResetService: PasswordResetService,
+  ) { }
 
   @Post('register')
   @StrictRateLimit()
@@ -72,6 +78,28 @@ export class AuthController {
     await this.authService.logout(readRefreshCookie(request));
 
     clearRefreshCookie(response);
+  }
+
+  // 202 for every address, known or not: the answer never reveals an account.
+  @Post('password-reset')
+  @StrictRateLimit()
+  @HttpCode(HttpStatus.ACCEPTED)
+  async requestPasswordReset(
+    @Body() requestDto: RequestPasswordResetDto,
+  ): Promise<void> {
+    await this.passwordResetService.request(requestDto.email);
+  }
+
+  @Post('password-reset/confirm')
+  @StrictRateLimit()
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async confirmPasswordReset(
+    @Body() confirmDto: ConfirmPasswordResetDto,
+  ): Promise<void> {
+    await this.passwordResetService.confirm(
+      confirmDto.token,
+      confirmDto.password,
+    );
   }
 
   @UseGuards(JwtAuthGuard)

@@ -17,6 +17,7 @@ function buildService(secret = SECRET): {
     jwtSecret: secret,
     accessTtlSeconds: 900,
     refreshTtlDays: 7,
+    passwordResetTtlMinutes: 30,
   });
 
   return { service, jwtService };

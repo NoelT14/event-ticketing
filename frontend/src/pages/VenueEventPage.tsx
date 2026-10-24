@@ -13,6 +13,7 @@ import { formatRange } from '../format';
 import { useAction } from '../hooks/useAction';
 import { useAsync } from '../hooks/useAsync';
 import { EventForm } from '../venue/EventForm';
+import { SalesSection } from '../venue/SalesSection';
 import { TicketTypeForm } from '../venue/TicketTypeForm';
 import { useVenueOrganization } from '../venue/useVenueOrganization';
 import { draftTicketTypesFor, findOrganizationEvent, rememberDraftTicketType } from '../venue/venue-data';
@@ -162,6 +163,8 @@ export function VenueEventPage() {
             </p>
           </section>
         )}
+
+        {!isDraft && <SalesSection eventId={event.id} />}
 
         <section>
           <div className="section-title">

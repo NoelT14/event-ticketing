@@ -3,11 +3,13 @@ import { RequireAuth, RequireRole } from './auth/RequireAuth';
 import { Layout } from './components/Layout';
 import { AdminPage } from './pages/AdminPage';
 import { EventDetailPage } from './pages/EventDetailPage';
+import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
 import { HomePage } from './pages/HomePage';
 import { LoginPage } from './pages/LoginPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { RegisterPage } from './pages/RegisterPage';
 import { ReservationsPage } from './pages/ReservationsPage';
+import { ResetPasswordPage } from './pages/ResetPasswordPage';
 import { RouteErrorPage } from './pages/RouteErrorPage';
 import { VenueEventPage } from './pages/VenueEventPage';
 import { VenuePage } from './pages/VenuePage';
@@ -24,6 +26,8 @@ export const router = createBrowserRouter([
           { path: 'events/:id', Component: EventDetailPage },
           { path: 'login', Component: LoginPage },
           { path: 'register', Component: RegisterPage },
+          { path: 'forgot-password', Component: ForgotPasswordPage },
+          { path: 'reset-password', Component: ResetPasswordPage },
           {
             Component: RequireAuth,
             children: [

@@ -19,6 +19,8 @@ logs/
 # Test output
 coverage/
 .nyc_output/
+test-results/
+playwright-report/
 
 # Caches
 .vite/

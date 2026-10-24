@@ -1,10 +1,12 @@
 import { plainToInstance, Transform, Type } from 'class-transformer';
 import {
   IsBoolean,
+  IsEmail,
   IsEnum,
   IsInt,
   IsNotEmpty,
   IsString,
+  IsUrl,
   Max,
   Min,
   MinLength,
@@ -143,6 +145,33 @@ export class EnvironmentVariables {
   @IsString()
   @IsNotEmpty()
   KAFKA_BROKERS: string;
+
+  @IsString()
+  @IsNotEmpty()
+  SMTP_HOST: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  SMTP_PORT: number;
+
+  @IsEmail()
+  MAIL_FROM: string;
+
+  // Links in emails are built from this, never from a request's Host header.
+  @IsUrl({
+    protocols: ['http', 'https'],
+    require_protocol: true,
+    require_tld: false,
+  })
+  FRONTEND_URL: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(5)
+  @Max(120)
+  PASSWORD_RESET_TTL_MINUTES: number;
 }
 
 /**

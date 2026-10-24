@@ -85,6 +85,20 @@ services:
       retries: 10
       start_period: 20s
 
+  mailpit:
+    # Catches every email the backend sends and shows it in a web page; nothing leaves the machine.
+    image: axllent/mailpit:v1.31.4
+    container_name: event-ticketing-mailpit
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SMTP_PORT}:1025"
+      - "127.0.0.1:${MAILPIT_UI_PORT}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
 volumes:
   postgres_data:
   redis_data:

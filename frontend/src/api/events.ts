@@ -1,5 +1,5 @@
 import { apiGet, apiPatch, apiPost } from './client';
-import type { EventDetailsResponse, EventResponse, Paginated, TicketTypeResponse } from './types';
+import type { EventDetailsResponse, EventResponse, EventSalesResponse, Paginated, TicketTypeResponse } from './types';
 
 export interface PageQuery {
   limit: number;
@@ -57,4 +57,8 @@ export function createTicketType(eventId: string, input: TicketTypeInput): Promi
 
 export function updateTicketType(id: string, input: Partial<TicketTypeInput>): Promise<TicketTypeResponse> {
   return apiPatch(`/ticket-types/${encodeURIComponent(id)}`, { body: input });
+}
+
+export function getEventSales(eventId: string, signal?: AbortSignal): Promise<EventSalesResponse> {
+  return apiGet(`/events/${encodeURIComponent(eventId)}/sales`, { signal });
 }
