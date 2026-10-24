@@ -601,13 +601,12 @@ describe('Reservation expiry (e2e)', () => {
       expect(calledAt).toHaveLength(5);
 
       const gaps = calledAt.slice(1).map((at, index) => at - calledAt[index]);
+      const configured = [1000, 2000, 4000, 8000];
 
-      expect(gaps[0]).toBeGreaterThanOrEqual(900);
-
-      // Each gap roughly doubles; plain "longer" would pass a fixed backoff by luck.
-      for (let index = 1; index < gaps.length; index += 1) {
-        expect(gaps[index]).toBeGreaterThan(gaps[index - 1] * 1.5);
-      }
+      // Lower bounds only: a late retry lengthens a gap, a fixed backoff fails the second one.
+      gaps.forEach((gap, index) => {
+        expect(gap).toBeGreaterThanOrEqual(configured[index] * 0.9);
+      });
 
       // The failed set is for reading; recovery never asks Redis.
       vi.restoreAllMocks();
