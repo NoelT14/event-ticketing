@@ -14,6 +14,32 @@ We will work incrementally according to the phases defined below.
 
 ---
 
+# Phase Status
+
+As of 2026-10-24.
+
+| Phase | Title | Status |
+|---|---|---|
+| 0 | Project Setup | Complete (2026-08-29) |
+| 1 | Authentication and Database Fundamentals | Complete (2026-08-30) |
+| 2 | Authorization and Resource Ownership | Complete (2026-09-06) |
+| 3 | Events and Tickets | Complete (2026-09-20) |
+| 4 | Transactions and Concurrency | Complete (2026-10-04) |
+| 5 | Redis, Caching, and BullMQ | Complete (2026-10-11) |
+| 6 | Background Jobs | Complete (2026-10-21) |
+| 7 | Events and Transactional Outbox | Complete (2026-10-24) |
+| 8 | Kafka and Distributed System Concepts | Complete (2026-10-24) |
+| 9 | Testing and Testcontainers | **Next** |
+| 10 | Containerization | Not started |
+| 11 | Nginx, Reverse Proxy, and HTTPS | Not started |
+| 12 | CI/CD and VPS Deployment | Not started |
+
+Built after Phase 8, outside the numbered phases: password reset, the sales view, and browser tests.
+
+Continuous tracks running alongside the phases: Security, Database, Architecture, Operations.
+
+---
+
 # General Rules
 
 Do not assume missing requirements.
