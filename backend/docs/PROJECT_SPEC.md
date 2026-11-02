@@ -16,7 +16,7 @@ We will work incrementally according to the phases defined below.
 
 # Phase Status
 
-As of 2026-10-24.
+As of 2026-10-30.
 
 | Phase | Title | Status |
 |---|---|---|
@@ -33,8 +33,11 @@ As of 2026-10-24.
 | 10 | Containerization | Not started |
 | 11 | Nginx, Reverse Proxy, and HTTPS | Not started |
 | 12 | CI/CD and VPS Deployment | Not started |
+| 13 | Extract One Service | Not started |
 
 Built after Phase 8, outside the numbered phases: password reset, the sales view, and browser tests.
+
+Added on 2026-10-30: the API and worker split in Phase 10, load balancing in Phase 11, and Phase 13.
 
 Continuous tracks running alongside the phases: Security, Database, Architecture, Operations.
 
@@ -833,12 +836,20 @@ Before implementation, explain:
 - Development versus production images
 - Multi-stage builds
 - Container security
+- Stateless processes, and what lets one image run as several instances
+- API and worker processes from the same image
+- Liveness versus readiness checks
+- Why a consumer group never has more active consumers than its topic has partitions
 
 Create:
 
 - Production Dockerfile for NestJS
 - Production build strategy for React
 - Docker Compose configuration for the complete application where appropriate
+- Separate API and worker processes from one NestJS image: the API serves HTTP, the worker runs the background work
+- Health checks that tell alive from ready
+
+Decide which process runs the job schedulers, the BullMQ workers, the Kafka consumers and the outbox relay.
 
 Do not blindly reuse development configurations for production.
 
@@ -870,19 +881,22 @@ Before implementation, explain:
 - TLS termination
 - Static file serving
 - Why backend services should not necessarily be directly exposed publicly
+- Load balancing across API replicas
+- What already lets the API run as several instances: shared state in Postgres and Redis, `SKIP LOCKED` and the lease on the outbox relay, Kafka consumer groups, job schedulers under fixed ids
+- The connection budget: every process holds its own database pool
+- Why replicas on one VM show the mechanics but do not add availability
 
 Target architecture:
 
 Internet
     ↓
 Nginx
-    ↓
-    ├── NestJS API
-    │
-    └── React application
-            │
-            ▼
-    PostgreSQL / Redis
+    ├── React application (static files)
+    └── NestJS API, 2 replicas
+            ↓
+    PostgreSQL / Redis / Kafka
+            ↑
+    NestJS worker
 
 Configure as appropriate:
 
@@ -892,8 +906,10 @@ Configure as appropriate:
 - HTTPS
 - Forwarded headers
 - Basic security headers
+- Load balancing across the API replicas
+- Trusted forwarded headers, so the rate limiter keys on the client address rather than on Nginx
 
-Do not expose PostgreSQL or Redis publicly.
+Do not expose PostgreSQL, Redis or Kafka publicly.
 
 ---
 
@@ -910,7 +926,7 @@ Before implementation, explain:
 - Environment variables
 - Secrets management
 - CI/CD responsibilities
-- Database migrations during deployment
+- Database migrations during deployment, run once per deployment rather than by every instance
 - Health checks
 - Rollback considerations
 - Database backups
@@ -949,6 +965,47 @@ Do not expose:
 - Internal services
 
 directly to the public internet unless explicitly required.
+
+---
+
+# PHASE 13 — Extract One Service
+
+Goal:
+
+Extract exactly one module into a separately deployed service, and learn what a service boundary costs.
+
+Start only after Phase 12 has deployed the modular monolith. A pipeline that already deploys one application is easier to extend than one built for several at once.
+
+Candidate:
+
+The sales read model: the `ticket-sales` Kafka consumer, the `ticket_type_sales` table, its inbox rows, and `GET /events/:eventId/sales`. It already takes its input only from Kafka and owns its table and its idempotency.
+
+Confirm the candidate before implementation. Do not extract a module without a concrete boundary and reason.
+
+Before implementation, explain:
+
+- Modular monolith versus microservices
+- Why the purchase path stays in the monolith: reservations, ticket types, payments and credits share one transaction with a fixed lock order, and separate services would replace it with a saga and compensating actions
+- Data ownership: a database per service versus a shared database
+- How the service authorizes `GET /events/:eventId/sales` without joining `events` and `organizations`
+- How the service verifies access tokens, and whether an HS256 secret shared between services is acceptable
+- Synchronous calls versus events between services
+- Eventual consistency in a view an organizer reads
+- Failure modes: the service down, the service lagging behind Kafka
+- Testing across a service boundary
+- Where the service's code lives, since the repository is locked to two application folders
+
+Create as appropriate:
+
+- The service as its own deployable with its own image
+- Nginx routing for its endpoints
+- CI that builds and tests every application
+
+Do not:
+
+- Split the purchase path
+- Extract more than one service in this phase
+- Introduce a service mesh, an API gateway product, or service discovery beyond Docker DNS and Nginx
 
 ---
 

@@ -7,7 +7,7 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
 ## Sources of truth
 
 1. This file: rules, locked decisions, current phase. **Wins on any conflict.**
-2. `docs/PROJECT_SPEC.md`: the full phase-by-phase curriculum (Phases 0 to 12 plus the security,
+2. `docs/PROJECT_SPEC.md`: the full phase-by-phase curriculum (Phases 0 to 13 plus the security,
    database, architecture, and operations tracks). Read the section for the current phase before
    starting it.
 3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
@@ -28,6 +28,19 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
   decided in Phase 3.
 - **Knex is used because the owner already knows it**; TypeORM entities are used because the owner
   knows them from Nest. Do not relitigate either choice.
+
+### Amendment to the spec (agreed 2026-10-30)
+
+Load balancing and one extracted service are added to the plan; the spec holds the detail.
+- **Phase 10** splits the backend into an API process and a worker process from one image. Which
+  process runs the job schedulers, BullMQ workers, Kafka consumers and outbox relay is decided there.
+- **Phase 11** runs two API replicas behind an Nginx upstream and makes the rate limiter key on the
+  forwarded client address. On one VM this shows the mechanics; it does not add availability.
+- **Phase 13**, after the first deploy works, extracts exactly one service. The candidate is the
+  sales read model (`ticket-sales` consumer, `ticket_type_sales`, `GET /events/:eventId/sales`),
+  because it already takes input only from Kafka and owns its table and inbox.
+- **The purchase path is never split.** Reservations, ticket types, payments and credits share one
+  transaction with a fixed lock order; separate services would replace it with a saga.
 
 ## Hard rules
 
@@ -66,6 +79,7 @@ document, leaving the reasoning and what verified it, so the doc cannot drift fr
   infrastructure: PostgreSQL, Redis (Phase 5), Kafka (Phase 8) and Mailpit, which catches every
   email in development.
 - No Dockerfiles for the apps before Phase 10. No Nginx before Phase 11. No Kafka before Phase 8.
+  No separately deployed services before Phase 13.
 - Host is Windows 10 with PowerShell. Docker Desktop with the WSL2 backend. LF line endings are
   enforced by `.gitattributes`. Prefer packages with prebuilt Windows binaries.
 
@@ -610,7 +624,8 @@ Five things worth carrying forward:
 Deliberately still open: the inbox grows without a purge; if Kafka is down at boot the consumers
 stay stopped until a restart, while the producer reconnects on the next publish; ~~nothing reads
 `ticket_type_sales` yet~~ (closed by the sales view); `health` does not check Kafka; and no module
-is extracted into a service, since the spec asks for that only with a concrete boundary and reason.
+is extracted into a service, since the spec asks for that only with a concrete boundary and reason
+(planned as Phase 13 on 2026-10-30).
 
 ### After Phase 8 — password reset, sales view, browser tests (2026-10-24)
 
