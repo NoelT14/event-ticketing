@@ -241,12 +241,24 @@ No circular module imports; if one appears, the boundary is wrong.
   because they share one real database. `test/create-test-app.ts` boots the app
   exactly as `main.ts` does through the shared `configureApp`, so e2e tests
   exercise the real prefix, body limits, pipe and filter.
-- Testcontainers (real PostgreSQL) introduced at the first test that needs the database, at the
-  latest in Phase 4. Migrations are applied programmatically with `knex.migrate.latest()`.
-- Supertest e2e for auth flows in Phase 1 or 2. Phase 9 hardens and widens coverage.
+- **Testcontainers since Phase 9.** `test/global-setup.ts` starts Postgres, Redis, Kafka and
+  Mailpit once per e2e run (same images as `compose.yaml`; bump them together), migrates with
+  `knex.migrate.latest()`, and provides a hermetic environment that `test/setup-env.ts` copies into
+  `process.env`, with a random `JWT_SECRET` and Postgres password per run. The e2e suite never
+  touches the development stack and does not read `.env`; it needs Docker and nothing else.
+- Docker Desktop has `"ip": "127.0.0.1"` in `%USERPROFILE%\.docker\daemon.json`, because
+  Testcontainers publishes ports on every interface and offers no option to change it.
+- `test/schema.e2e-spec.ts` must have a case for every `CHECK`, `UNIQUE` and `FOREIGN KEY`; a
+  migration that adds a constraint without one fails the suite. It also fails when an entity drifts
+  from the migrated schema.
+- `test/security.e2e-spec.ts` reads every route from Express: a new route answers anonymous callers
+  with 401 unless it is added to the public list there.
+- Coverage is a map, not a target: `npm run test:cov` and `npm run test:e2e:cov` report every file
+  under `src/`, with no threshold.
 - Browser tests: Playwright in `frontend/e2e/`, run with `npm run test:browser` from `frontend/`.
   They start their own backend (port 3100) and Vite (5174), seed an admin of their own, and use the
-  dev database without truncating it. Never run them together with `test:e2e`.
+  dev database without truncating it. Since Phase 9 they share nothing with `test:e2e`, which runs
+  on its own containers (true by construction; the two have not been run side by side).
 
 ## Design-ahead decisions (planned now, built at the named phase)
 
@@ -523,8 +535,9 @@ Five things worth carrying forward:
   It needs a `try/catch` per row.
 - **`queue.drain(true)` does not stop a job scheduler** (measured: 7 jobs in 3 s after a drain). A
   schedule written by `start:dev` lives in the shared Redis and fires during e2e runs, so the expiry
-  suite removes it in `beforeAll`. Do not run `start:dev` and `test:e2e` together: its worker takes
-  the tests' jobs.
+  suite removes it in `beforeAll`. ~~Do not run `start:dev` and `test:e2e` together: its worker
+  takes the tests' jobs.~~ Closed by Phase 9: the e2e suite has its own Redis, and the two were run
+  side by side.
 - **`onModuleDestroy` earns its place although `@nestjs/bullmq` closes workers itself.** It does so
   in `onApplicationShutdown`, the phase in which TypeORM destroys the `DataSource`; with the hook
   removed, the in-flight job's write was lost.
@@ -644,9 +657,9 @@ and build clean in both apps, and every new test seen failing against code broke
 guards (12 breaks for reset, 4 for sales, 3 in the browser).
 
 Five things worth carrying forward:
-- **The `.env` admin and the e2e suites share `admin@example.com`.** After a `test:e2e` run,
-  `seed:admin` only re-promotes that account and keeps the test password, so the `.env` password
-  stops working. The browser tests seed `browser-admin@example.com` instead.
+- ~~**The `.env` admin and the e2e suites share `admin@example.com`.**~~ Closed by Phase 9: the
+  e2e suites run on their own database and never touch the `.env` admin. The browser tests still
+  seed `browser-admin@example.com`.
 - **A `null` wildcard in a scoped query is a trap.** `$2 IS NULL OR organization_id = $2`, with
   `null` meaning "admin", would also hand every event to a caller who has no organization. An
   explicit `isAdmin` flag makes that caller match nothing.
@@ -659,4 +672,49 @@ Five things worth carrying forward:
 
 Deliberately still open: the Kafka boot delay above; `npm audit` in `frontend/` reports two high
 advisories that predate this work (`vite` 8.2.x and `source-map-js`); verification and
-notification emails; and demo data in the dev database is wiped by every `test:e2e` run.
+notification emails; and ~~demo data in the dev database is wiped by every `test:e2e` run~~
+(closed by Phase 9).
+
+### PHASE 9 — complete (2026-11-07)
+
+Testing and Testcontainers, run as a hardening pass. `docs/PHASE_9.md` holds the reasoning, the
+findings and what verified each slice; the plan in Albanian is `git show 4735f7c:backend/docs/PHASE_9.md`.
+**Not committed yet** at the time of writing.
+
+Decided by the owner on 2026-11-02 (V1 to V5 in the doc): one set of containers per run in Vitest's
+`globalSetup`; Kafka from the same `apache/kafka` image through `GenericContainer`; only the
+`testcontainers` package; a hermetic test environment with per-run secrets; and Docker Desktop
+binding published ports to `127.0.0.1`.
+
+Delivered and verified: the e2e suite on throwaway Postgres, Redis, Kafka and Mailpit, independent
+of the development stack and of `.env`; a schema suite (every `down()` the exact inverse of its
+`up()` at each of 14 steps, 31 cases covering all 29 constraints with a registry that fails on an
+uncovered one, and a TypeORM drift guard); 53 new unit tests in 7 files with DI as the seam; four
+races through HTTP, including the spec's 1 ticket against 100 buyers; a security suite (401 on every
+non-public route read from Express, 8 mass-assignment cases, prototype pollution, SQL stored as
+text); and coverage as a map (92.6% lines and 74.0% branches merged), which found two untested
+rules. 101 unit and 367 e2e tests; typecheck, lint and build clean; 25 deliberate breaks, every one
+caught. The last full run, on the final code: 26 files, 367 of 367, in 402 s.
+
+Five things worth carrying forward:
+- **Testcontainers publishes on every interface**, undoing the loopback binding `compose.yaml`
+  chose on purpose; it has no option for it. Fixed with `"ip": "127.0.0.1"` in Docker's engine
+  config and verified with `docker ps`.
+- **TypeORM's schema diff against a Knex schema is pure noise in four shapes** (dropping `CHECK`s,
+  indexes and Knex-named uniques, renaming foreign keys, `CURRENT_TIMESTAMP` versus `now()`) and no
+  column change. Classified by shape, "anything else is drift" became a guard with no false alarms.
+- **A race test can pass because another guard stops the race.** "Charged once" passed with the
+  confirm lock removed, because the balance refused the second charge. The data now leaves the lock
+  as the only defence.
+- **Heavy work inside an `it` is flaky under load.** The default timeout is 5 s; the migration test
+  and the drift guard now have room, and boot like every other suite.
+- **Mailpit's receive stamps do not follow send order on this machine** (one pair in five came back
+  reversed). The reset test now never depends on which email is "newest". Same family as Phase 7:
+  never order by a clock you do not own.
+
+Deliberately still open: the e2e run takes 8 to 13 minutes; the browser tests still use the
+development stack; image tags are duplicated in `compose.yaml` and `test/global-setup.ts`;
+moderate `npm audit` advisories through `testcontainers` (dev-only, accepted); `__proto__` and
+`constructor` in a body are dropped by `class-transformer` rather than refused; `seed-admin` has no
+test until Phase 12; the README beyond its test section still describes Phase 2; and `PHASE_9.md`
+becomes code-only once the phase is committed.

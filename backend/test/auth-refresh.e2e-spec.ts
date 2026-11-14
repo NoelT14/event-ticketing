@@ -152,6 +152,19 @@ describe('Refresh, rotation and logout (e2e)', () => {
       .expect(401);
   });
 
+  it('rejects a refresh token past its expiry, though it was never used', async () => {
+    const response = await login();
+
+    await dataSource.query(
+      `UPDATE refresh_tokens SET expires_at = now() - interval '1 second'`,
+    );
+
+    await request(app.getHttpServer())
+      .post('/api/v1/auth/refresh')
+      .set('Cookie', cookieHeader(response))
+      .expect(401);
+  });
+
   it('logs out, clears the cookie, and kills the family', async () => {
     const cookie = cookieHeader(await login());
 

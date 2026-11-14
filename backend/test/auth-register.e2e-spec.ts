@@ -3,12 +3,7 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 import { createTestApp } from './create-test-app.js';
 
-/**
- * WARNING: this suite truncates the `users` table. `.env` points at the local
- * development database, which holds nothing worth keeping. Do not point it at
- * anything you care about. Phase 9 removes the hazard by giving each run its
- * own throwaway database through Testcontainers.
- */
+// Truncates users. The database is this run's throwaway container.
 describe('POST /auth/register (e2e)', () => {
   let app: NestExpressApplication;
   let dataSource: DataSource;

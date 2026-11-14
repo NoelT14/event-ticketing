@@ -372,9 +372,20 @@ describe('Password reset (e2e)', () => {
       const older = resetTokenIn(await emailText(email, 1));
 
       await passwordReset.sendLink(email);
-      const newer = resetTokenIn(await emailText(email, 2));
+      await emailText(email, 2);
 
-      expect(newer).not.toBe(older);
+      // Not "the newest": Mailpit's receive stamps do not always follow send order.
+      const tokens = await Promise.all(
+        (await emailsTo(email)).map(async (message) =>
+          resetTokenIn(await textOf(message)),
+        ),
+      );
+      const newer = tokens.find((token) => token !== older);
+
+      if (newer === undefined) {
+        throw new Error('The second email carried the first link again');
+      }
+
       await confirm(older).expect(400);
       await confirm(newer).expect(204);
     });

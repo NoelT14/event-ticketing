@@ -11,7 +11,15 @@ export default defineConfig({
     // parallel would let them interfere with each other's state.
     fileParallelism: false,
 
-    // Removes the Kafka topics each test app created.
-    globalSetup: ['./test/kafka-global-setup.ts'],
+    // Throwaway Postgres, Redis, Kafka and Mailpit, started once per run.
+    globalSetup: ['./test/global-setup.ts'],
+    setupFiles: ['./test/setup-env.ts'],
+
+    coverage: {
+      include: ['src/**/*.ts'],
+      exclude: ['src/**/*.spec.ts'],
+      reportsDirectory: './coverage/e2e',
+      reporter: ['text-summary', 'json', 'html'],
+    },
   },
 });

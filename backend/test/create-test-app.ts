@@ -33,9 +33,7 @@ const unlimitedStorage: ThrottlerStorage = {
  * exercise the actual global prefix, body limits, pipe and filter rather than a
  * differently-configured stand-in.
  *
- * Requires the development Postgres, Redis and Kafka to be running:
- * `docker compose up -d` from the repository root. Phase 9 replaces that with
- * Testcontainers.
+ * Its infrastructure is the throwaway set started by `test/global-setup.ts`.
  */
 export async function createTestApp(
   options: TestAppOptions = {},

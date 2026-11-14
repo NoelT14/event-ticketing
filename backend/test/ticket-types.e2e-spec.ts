@@ -262,6 +262,22 @@ describe('Ticket types (e2e)', () => {
     });
 
     // 80 sold, raise 500 -> 600, so available must go 420 -> 520.
+    it('refuses a rename to a name the event already uses, with 409', async () => {
+      await createTier(eventA, organizerToken);
+      const id = await createTier(eventA, organizerToken, {
+        ...validTier,
+        name: 'Balcony',
+      });
+
+      await request(app.getHttpServer())
+        .patch(`/api/v1/ticket-types/${id}`)
+        .set('Authorization', `Bearer ${organizerToken}`)
+        .send({ name: validTier.name })
+        .expect(409);
+
+      expect((await tierRow(id))?.name).toBe('Balcony');
+    });
+
     it('raising capacity raises what is available by the same amount', async () => {
       const id = await createTier(eventA, organizerToken);
       await markSold(id, 80);

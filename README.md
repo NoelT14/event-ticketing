@@ -117,8 +117,9 @@ Run from `backend/`:
 | --- | --- |
 | `npm run start:dev` | API with watch mode |
 | `npm run build` | Compile to `dist/` |
-| `npm test` | Unit tests (39) |
-| `npm run test:e2e` | End-to-end tests (59). **Needs Postgres running** |
+| `npm test` | Unit tests (101) |
+| `npm run test:e2e` | End-to-end tests (367). **Needs Docker running**; starts its own Postgres, Redis, Kafka and Mailpit |
+| `npm run test:cov` / `npm run test:e2e:cov` | The same with a coverage report in `coverage/` |
 | `npm run lint` | oxlint |
 | `npm run typecheck` | Type-check the app |
 | `npm run typecheck:db` | Type-check `knexfile.cjs` and the migrations |
@@ -135,14 +136,14 @@ Run from `frontend/`: `npm run dev`, `npm run build`, `npm run lint`.
 so a direct `npx knex migrate:make name` fails with "Failed to resolve config
 file". The scripts pass `--knexfile knexfile.cjs`, which is what makes it work.
 
-**The e2e suite truncates the `users` table**, which cascades to
-`refresh_tokens`. It points at the local development database via `.env`. Do not
-aim it at anything you care about. Phase 9 removes the hazard by giving each run
-its own throwaway database through Testcontainers.
+**The e2e suite runs on throwaway containers** (Testcontainers), started once
+per run. It never touches the development database and does not read `.env`, so
+it can run while `npm run start:dev` is up. If Docker is not running, it fails in
+global setup before any test runs.
 
-If the database is unreachable, the e2e run reports every test as *skipped*
-rather than failed. The real signals are the `Test Files ... failed` line and a
-non-zero exit code, so CI cannot mistake it for a pass.
+Testcontainers publishes container ports on every network interface. To keep
+them on loopback, as `compose.yaml` does, add `"ip": "127.0.0.1"` under Docker
+Desktop, Settings, Docker Engine.
 
 ## Layout
 

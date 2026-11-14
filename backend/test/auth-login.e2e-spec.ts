@@ -3,7 +3,7 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 import { createTestApp } from './create-test-app.js';
 
-// Truncates the users table. See the warning in auth-register.e2e-spec.ts.
+// Truncates the users table.
 describe('Login and access tokens (e2e)', () => {
   let app: NestExpressApplication;
   let dataSource: DataSource;
