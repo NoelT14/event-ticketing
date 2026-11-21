@@ -5,6 +5,8 @@
 !nest-cli.json
 !tsconfig.json
 !tsconfig.build.json
+!knexfile.cjs
+!db
 !src
 # Tests are not compiled into the image; editing one must not invalidate the build layer.
 src/**/*.spec.ts

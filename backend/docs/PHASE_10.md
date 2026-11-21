@@ -1,6 +1,6 @@
 # Phase 10: Containerization
 
-Status: **slice 1 done (2026-11-15).** Slices 2 to 5 are still the plan below.
+Status: **slices 1 and 2 done (2026-11-15, 2026-11-21).** Slices 3 to 5 are still the plan below.
 
 Goal: the backend runs from one production image as two processes (API and worker), next to the
 existing infrastructure in Compose, with health checks that tell alive from ready. The frontend gets
@@ -38,8 +38,8 @@ explains the ones it uses, in a few lines.
    - `auth.module.ts`: password-reset worker
 3. ~~**Kafka is unreachable from a container.**~~ Closed by slice 1. It advertises
    `127.0.0.1:9092`, so a container is told to connect to itself.
-4. **Migrations cannot run from the image.** `knex` and `dotenv` are devDependencies, and
-   `knexfile.cjs` requires `../.env`.
+4. ~~**Migrations cannot run from the image.**~~ Closed by slice 2. `knex` and `dotenv` are
+   devDependencies, and `knexfile.cjs` requires `../.env`.
 5. **One health endpoint.** `GET /api/v1/health` checks Postgres and Redis. Nothing answers "is the
    process alive" without touching a dependency.
 6. **`seed-admin.ts` boots the whole `AppModule`**, so while it runs it also starts every worker,
@@ -60,8 +60,8 @@ explains the ones it uses, in a few lines.
 | D6 | Health checks | Keep `GET /api/v1/health` as readiness (unchanged); add `GET /api/v1/health/live`, which touches no dependency. The worker has no HTTP server; Compose restarts it when it exits | A small internal health port in the worker |
 | D7 | Unused `argon2` | Remove it | Keep it |
 
-D5 and D7 were approved and built in slice 1 (2026-11-15). D1 to D4 and D6 are confirmed at the
-slice that needs them.
+D5 and D7 were approved and built in slice 1 (2026-11-15), D3 in slice 2 (2026-11-21). D1, D2, D4
+and D6 are confirmed at the slice that needs them.
 
 Effect of D2: the API never connects to Kafka, so a Kafka outage no longer delays API boot by about
 three minutes. The delay moves to the worker, where nobody waits on it.
@@ -142,15 +142,78 @@ Findings:
   and split the 3 partitions 2 and 1. A killed member was evicted after about 10 s.
 - Container logs are in UTC.
 
-**Slice 2: migrations from the image**
-- Edit `backend/package.json` (`knex` to dependencies) and `backend/knexfile.cjs` (D3).
-- Edit `compose.yaml`: the `migrate` service; `api` starts only after it succeeds.
-- Verify: `migrate` exits 0 and a second run changes nothing; `typecheck:db` clean.
+**Slice 2: migrations from the image. Done (2026-11-21).**
+
+Built: `knex` moved to `dependencies` and `dotenv` removed; `knexfile.cjs` loads `../.env` with
+`process.loadEnvFile` only when the file exists; `db/` and `knexfile.cjs` in the image; in
+`compose.yaml` an `x-backend` block and a one-off `migrate` service that `api` waits for (D3).
+
+Decided in this slice (M1 to M6 in the conversation), approved 2026-11-16:
+- **Same image, `knex` in `dependencies`.** Migrations and the code that expects their schema ship
+  under one tag. A separate migration target would need a second `node_modules` tree beside the
+  pruned one. Cost: knex plus 18 packages only it pulled in; the image went from 342 to 345 MB.
+- **A one-off service, not a step in the API's start.** With two API replicas (Phase 11), two
+  migrators would race and Knex's lock would fail one of them; a long migration would delay every
+  instance; and the API would need DDL rights. Phase 12 can give `migrate` a DDL user and the API a
+  DML-only one.
+- **`process.loadEnvFile` instead of `dotenv`.** Measured on Node 24: a variable already in the
+  environment wins over the file, as with `dotenv`, and a missing file throws `ENOENT`, hence the
+  `existsSync` guard. Both parsers read the 32 keys of the local `.env` identically. `dotenv` had
+  no other direct user; it stays in `node_modules` only as a dependency of `@nestjs/config`.
+- **The Knex CLI with the same arguments as `npm run db:up`**, through
+  `node node_modules/knex/bin/cli.js`, since the image has no npm. One command in development and
+  in the container, and no second script.
+- **`db/` and `knexfile.cjs` are copied from the build context** into the runtime stage,
+  root-owned like the rest.
+- **`x-backend` holds what every backend service shares** (profile, build, image, `read_only`,
+  `cap_drop`, `no-new-privileges`), merged with `<<: *backend`, so `migrate`, `api` and the
+  slice 3 worker cannot drift apart. Every service using the image also declares its build, so
+  `docker compose up -d migrate` alone never tries to pull `event-ticketing-backend` from a
+  registry. `migrate` gets only the five `POSTGRES_*` variables.
+- **Seeding the admin from the image moves to slice 3.** `seed-admin.ts` boots the whole
+  `AppModule` and needs `ADMIN_*`, which the `api` service deliberately lacks.
+
+Why a rerun is safe: Postgres has transactional DDL and Knex wraps each migration in its own
+transaction. None of the 14 disables it, so a failed migration leaves no half-built schema, and
+`knex_migrations_lock` refuses a second concurrent migrator.
+
+Verified:
+- Typecheck, `typecheck:db`, lint, 101 unit tests and the build; the e2e suite, 26 files and 367 of
+  367 in 418 s. The tests migrate through `test/support/database.ts` and never read `knexfile.cjs`.
+- On the host, `npm run db:status` reads `.env` through `loadEnvFile` and finds nothing pending.
+- The image holds `db/` with 14 migrations and `knexfile.cjs`, the Knex CLI reports 3.3.0, both
+  native modules load, and of the devDependencies only `@types/node` is present.
+- Against the dev database, `migrate` exited 0 with `Already up to date`, and only then did `api`
+  start (health 200).
+- From zero, in a temporary `ticketing_fresh` database: `Batch 1 run: 14 migrations` with exit 0,
+  a second run `Already up to date`, and the same table list as the dev database. The database was
+  dropped afterwards.
+- The gate, against a broken migrator: with `knex_migrations_lock` held, `migrate` exited 1 with
+  `Migration table is already locked`, Compose stopped with `service "migrate" didn't complete
+  successfully`, and `api` never started. After releasing the lock the same command started it.
+
+Findings:
+- **`npm install <pkg>` leaves an existing devDependency where it is.** Moving it takes
+  `npm install -P`.
+- **Host ports on `127.0.0.1` are shared by every Compose project on the machine.** Another
+  project's Postgres held 5432, so `npm run db:status` reached that database; only a different
+  password kept `db:up` from migrating it. Its containers were stopped for the verification and
+  restarted afterwards.
+- **A dependent of a failed service is created but not started.** `api` stayed in `Created`.
+- **`migrate` belongs in the down command too.** Its stopped container keeps the old network id
+  just like `api`'s, so the compose header now says `docker compose down api migrate`.
+- **npm 11.19 in the image warns about install scripts outside `allowScripts`**, among them
+  `@confluentinc/kafka-javascript`, whose script downloads librdkafka. They still run. If npm
+  starts blocking them, the image would ship without the binary; the probe that loads both native
+  modules catches it when the base image is bumped.
+- **Compose builds the shared image once per service.** BuildKit dedupes the identical steps, so
+  the second build costs nothing.
 
 **Slice 3: API and worker split**
 - Create `backend/src/worker.ts` and the two root modules (D1).
 - Edit the five modules listed in section 2, item 2: background providers leave the HTTP modules.
-- Edit `src/scripts/seed-admin.ts` to load only what it needs.
+- Edit `src/scripts/seed-admin.ts` to load only what it needs, then run it from the image as a
+  one-off (moved here from slice 2).
 - Edit `test/create-test-app.ts` to boot both halves, so suites keep their in-process workers.
 - Edit `compose.yaml`: the `worker` service.
 - Verify: the e2e suite is green; across the two containers a reservation expires, the outbox
@@ -181,5 +244,11 @@ Findings:
   the API never reads. Resolved in slice 1 by listing variables per service.
 - `docker inspect` shows every injected variable in plain text, `JWT_SECRET` included. Secrets
   handling is Phase 12.
+- Host ports on `127.0.0.1` are shared with other Compose projects. A conflict either keeps our
+  infrastructure from starting or lets a host tool reach the other project's service; an
+  authentication failure against a local port is the hint to check `docker ps`.
+- Rollback stays manual, `migrate:rollback` through the same service, and the `role` migration's
+  `down` is destructive (Phase 2). The migrator and the API share one database user. Both are
+  Phase 12.
 - Extra worker replicas beyond 3 sit idle for Kafka (3 partitions), though they still share BullMQ
   jobs.

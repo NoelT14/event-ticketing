@@ -20,6 +20,8 @@ RUN rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /us
 # Root-owned on purpose: the process can read its code but not change it.
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
+COPY knexfile.cjs ./
+COPY db ./db
 COPY --from=build /app/dist ./dist
 
 USER node

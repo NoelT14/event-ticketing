@@ -1,7 +1,19 @@
 # Development infrastructure, plus the backend image under the "app" profile (Phase 10).
 # `docker compose up -d` starts infrastructure only; development still runs on the host.
-# Run `docker compose down api` before `docker compose down`: a plain down skips profiled services but removes their network.
+# Run `docker compose down api migrate` before `docker compose down`: a plain down skips profiled services but removes their network.
 name: event-ticketing
+
+# Shared by every service run from the backend image.
+x-backend: &backend
+  profiles: ["app"]
+  build: ./backend
+  image: event-ticketing-backend
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
 services:
   postgres:
     # Pinned major version. A major bump changes the on-disk format and the
@@ -103,11 +115,25 @@ services:
       timeout: 5s
       retries: 10
 
-  api:
-    profiles: ["app"]
-    build: ./backend
-    image: event-ticketing-backend
+  migrate:
+    <<: *backend
+    # One-off: applies pending migrations and exits, with the same command as `npm run db:up`.
+    command: ["node", "node_modules/knex/bin/cli.js", "--knexfile", "knexfile.cjs", "migrate:latest"]
     depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+
+  api:
+    <<: *backend
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -150,11 +176,6 @@ services:
     ports:
       # 3001 on the host, so start:dev can keep 3000.
       - "127.0.0.1:3001:3000"
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
 
 volumes:
   postgres_data:

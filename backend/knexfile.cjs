@@ -12,10 +12,14 @@
  * flags, no loader and no transpiler.
  */
 
+const fs = require('node:fs');
 const path = require('node:path');
 
-// The same root .env that Docker Compose reads, so the credentials cannot drift.
-require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
+// The root .env Compose reads; absent in a container, which gets its variables injected.
+const envFile = path.resolve(__dirname, '..', '.env');
+if (fs.existsSync(envFile)) {
+  process.loadEnvFile(envFile);
+}
 
 /** @type {import('knex').Knex.Config} */
 const config = {
