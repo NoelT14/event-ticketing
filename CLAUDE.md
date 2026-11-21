@@ -11,7 +11,7 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
    database, architecture, and operations tracks). Read the section for the current phase before
    starting it.
 3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
-   and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_8.md` are the completed
+   and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_10.md` are the completed
    records. `docs/PASSWORD_RESET.md`, `docs/SALES_VIEW.md` and `docs/BROWSER_TESTS.md` record the
    work done after Phase 8.
 
@@ -75,11 +75,14 @@ document, leaving the reasoning and what verified it, so the doc cannot drift fr
 
 ## Environment rules
 
-- Backend and frontend run locally (`npm run start:dev`, `npm run dev`). Docker runs only
-  infrastructure: PostgreSQL, Redis (Phase 5), Kafka (Phase 8) and Mailpit, which catches every
-  email in development.
-- No Dockerfiles for the apps before Phase 10. No Nginx before Phase 11. No Kafka before Phase 8.
-  No separately deployed services before Phase 13.
+- Development runs the backend and frontend on the host (`npm run start:dev`, `npm run dev`), and a
+  plain `docker compose up -d` starts only infrastructure: PostgreSQL, Redis (Phase 5), Kafka
+  (Phase 8) and Mailpit, which catches every email in development.
+- Since Phase 10 the backend image also runs in Compose, under profiles: `migrate`, `api` (on
+  `127.0.0.1:3001`) and `worker` in `app`, `seed-admin` in `seed`. Remove them with
+  `docker compose down api worker migrate seed-admin` before a plain `docker compose down`, which
+  skips profiled services but removes their network.
+- No Nginx before Phase 11. No separately deployed services before Phase 13.
 - Host is Windows 10 with PowerShell. Docker Desktop with the WSL2 backend. LF line endings are
   enforced by `.gitattributes`. Prefer packages with prebuilt Windows binaries.
 
@@ -129,10 +132,10 @@ the 0.3 footgun where `findOne({ where: { id: undefined } })` silently returned 
   straight to Express's `use()` when it mounts the not-found router, and
   Express 5 will not match a mount path without one. Without it, unmatched routes
   fall through to Express's default HTML error page instead of our JSON envelope.
-- Health endpoint at `GET /api/v1/health` reporting DB connectivity.
-  Hand-written (inject `DataSource`, `SELECT 1`), not `@nestjs/terminus`: there is one dependency
-  to check. Revisit Terminus in Phase 5/10 when there are several and containers need a
-  liveness/readiness split.
+- Health: `GET /api/v1/health` is readiness (Postgres down answers 503, Redis down 200 `degraded`)
+  and `GET /api/v1/health/live` is liveness, which touches no dependency (Phase 10). Still
+  hand-written, not `@nestjs/terminus`: two dependencies and two endpoints. The Compose healthcheck
+  on `api` calls readiness; the worker has none until Phase 12.
 - Validation: `class-validator` + `class-transformer` through a global `ValidationPipe`
   (`whitelist`, `forbidNonWhitelisted`, `transform`, `enableImplicitConversion: false`). Chosen over
   Zod for Nest idiom, decorator DTOs, and later Swagger compatibility. `whitelist` is the concrete
@@ -174,13 +177,15 @@ the 0.3 footgun where `findOne({ where: { id: undefined } })` silently returned 
 - PostgreSQL 17 via `compose.yaml` (`postgres:17`, **not** Alpine: glibc collation must match
   production, because collation decides index ordering and `ORDER BY` results). Named volume, not a
   bind mount (Windows permission/fsync failures). Published on `127.0.0.1` only.
-- **Knex is a CLI-only migration tool**, never a runtime dependency of the Nest app. Migrations are
-  **plain JavaScript (CommonJS)** in `backend/db/migrations/` with `// @ts-check` and JSDoc typing
-  (`/** @param {import('knex').Knex} knex */`). Chosen over TS migrations because there is no build
-  step, and the same files run unchanged from the CLI, from Vitest/Testcontainers, and inside a
-  production image. `backend/tsconfig.db.json` (`allowJs` + `checkJs`) plus `npm run typecheck:db`
-  makes `// @ts-check` real, since `tsc` otherwise ignores `.js`. `backend/knexfile.cjs` reads the
-  same root `.env`.
+- **Knex is a migration tool only**, never imported by the Nest app; since Phase 10 it is a
+  production dependency so the image can run migrations as the one-off `migrate` service.
+  Migrations are **plain JavaScript (CommonJS)** in `backend/db/migrations/` with `// @ts-check`
+  and JSDoc typing (`/** @param {import('knex').Knex} knex */`). Chosen over TS migrations because
+  there is no build step, and the same files run unchanged from the CLI, from
+  Vitest/Testcontainers, and inside a production image. `backend/tsconfig.db.json` (`allowJs` +
+  `checkJs`) plus `npm run typecheck:db` makes `// @ts-check` real, since `tsc` otherwise ignores
+  `.js`. `backend/knexfile.cjs` reads the same root `.env` through `process.loadEnvFile`, only when
+  the file exists; a container gets its variables injected.
 - **Always drive Knex through the npm scripts, never bare `npx knex`.** Knex 3.3 hardcodes the
   config extensions it will auto-discover as `['js','mjs','coffee','ts','eg','ls']`; `cjs` is not
   among them, so `npx knex migrate:make x` fails with "Failed to resolve config file". The scripts
@@ -235,6 +240,15 @@ Dependency direction: feature modules depend on `common`/`config`/`database`, ne
 `auth` depends on `users`. `reservations` depends on `events`/`ticket-types` and `payments`.
 No circular module imports; if one appears, the boundary is wrong.
 
+**Two processes since Phase 10.** `CoreModule` (configuration, database, BullMQ root) is shared;
+`ApiModule` holds HTTP; `WorkerModule` holds every BullMQ worker, job schedule, Kafka consumer and
+the outbox relay, each in a background module beside its feature module (`MaintenanceModule`,
+`OutboxRelayModule`, `ReservationExpiryModule`, `TicketSalesModule`, `PasswordResetWorkerModule`).
+`AppModule` imports both and is what `main.ts` (`start:dev`), the e2e suite and the browser tests
+boot; the containers run `api.ts` and `worker.ts`. What is split is the trigger, not the logic:
+services serve both. A background provider never goes in a module `ApiModule` loads, and an
+entity's relation targets must be registered wherever the entity is loaded.
+
 ### Testing
 - Vitest (Nest 12 scaffold) from Phase 0. `npm test` runs `src/**/*.spec.ts`;
   `npm run test:e2e` runs `test/**/*.e2e-spec.ts` with `fileParallelism: false`,
@@ -253,6 +267,9 @@ No circular module imports; if one appears, the boundary is wrong.
   from the migrated schema.
 - `test/security.e2e-spec.ts` reads every route from Express: a new route answers anonymous callers
   with 401 unless it is added to the public list there.
+- `test/process-split.e2e-spec.ts` reads the module declarations without opening a connection:
+  `ApiModule` must reach no background class, `WorkerModule` all of them, and every root (API,
+  worker, seed) must register its entities' relation targets.
 - Coverage is a map, not a target: `npm run test:cov` and `npm run test:e2e:cov` report every file
   under `src/`, with no threshold.
 - Browser tests: Playwright in `frontend/e2e/`, run with `npm run test:browser` from `frontend/`.
@@ -679,7 +696,7 @@ notification emails; and ~~demo data in the dev database is wiped by every `test
 
 Testing and Testcontainers, run as a hardening pass. `docs/PHASE_9.md` holds the reasoning, the
 findings and what verified each slice; the plan in Albanian is `git show 4735f7c:backend/docs/PHASE_9.md`.
-**Not committed yet** at the time of writing.
+Committed as `8cb829b`.
 
 Decided by the owner on 2026-11-02 (V1 to V5 in the doc): one set of containers per run in Vitest's
 `globalSetup`; Kafka from the same `apache/kafka` image through `GenericContainer`; only the
@@ -718,3 +735,46 @@ moderate `npm audit` advisories through `testcontainers` (dev-only, accepted); `
 `constructor` in a body are dropped by `class-transformer` rather than refused; `seed-admin` has no
 test until Phase 12; the README beyond its test section still describes Phase 2; and `PHASE_9.md`
 becomes code-only once the phase is committed.
+
+### PHASE 10 — complete (2026-11-21)
+
+Containerization. `docs/PHASE_10.md` holds the code of every file; the version with the reasoning,
+findings and broken-code proofs is `git show e06cd2f:backend/docs/PHASE_10.md`. Committed one
+slice per commit as `42112bd`, `cc45ba0`, `3db374f`, `21274a4` and `e06cd2f`.
+
+Delivered and verified: one backend image (`node:24.22.1-trixie-slim`, two stages, devDependencies
+pruned, npm removed, root-owned files, user `node`, 345 MB) run by Compose under the `app` profile
+with `read_only`, no capabilities and `no-new-privileges`; Kafka with a `HOST` and a `DOCKER`
+listener; a one-off `migrate` service the others wait for, with Knex in the image and
+`process.loadEnvFile` in place of `dotenv`; the API and worker split (`CoreModule`, `ApiModule`,
+`WorkerModule`, five background modules), so the API serves in 3.8 s with Kafka down instead of
+176 s; `seed-admin` as a one-off in the `seed` profile; `GET /health/live` beside readiness, and a
+readiness healthcheck on `api`; and a frontend image whose `dist` is byte-identical to a host
+build. 102 unit and 373 e2e tests; typecheck, lint and build clean; every new test seen failing
+first.
+
+Five things worth carrying forward:
+- **An entity's relation target must be registered wherever the entity is.** Under
+  `autoLoadEntities`, the worker loaded `User` and `TicketType` without `OrganizationModule` and
+  `EventModule`, and TypeORM refused to start. The e2e suite cannot see this, because `AppModule`
+  loads everything; `test/process-split.e2e-spec.ts` checks each root.
+- **A plain `docker compose down` skips profiled services but removes their network**, and the
+  stopped container then fails with `network not found`. Naming a service enables only its own
+  profile, so a dependency must share it: `migrate` is in both `app` and `seed`.
+- **Host ports on `127.0.0.1` are shared with every Compose project on the machine.** Another
+  project's Postgres held 5432 and `npm run db:status` reached it; only a different password kept a
+  migration off the wrong database.
+- **Compose never restarts an unhealthy container.** Its healthcheck feeds `depends_on`, the wait
+  option of `up` and `docker ps`, so it calls readiness, and liveness waits for a supervisor.
+  Measured: `api` unhealthy after 39 s with Postgres down, still running, healthy again 11 s after
+  it came back.
+- **Removing npm from the runtime image does not shrink it**: the base layer keeps the files. And
+  `npm install <pkg>` does not move an existing devDependency; that takes `-P`.
+
+Deliberately still open: the worker has no healthcheck and no service has a restart policy
+(Phase 12); one environment and one validation serve both processes, so the worker holds
+`JWT_SECRET` and the API holds Kafka and SMTP settings; the worker connects to Kafka as
+`event-ticketing-api`; `vite` 8.2.0 to 8.2.3 dev-server advisories (fixed from 8.2.4, not bumped);
+npm 11 `allowScripts` warnings over the librdkafka download; base images pinned by tag, not digest;
+manual rollback and one database user for migrator and API; two connection pools, three with
+Phase 11's replica; and the browser path to the API container driven with curl only.

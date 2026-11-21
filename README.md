@@ -66,9 +66,9 @@ cd ../frontend && npm install
 ## Running
 
 ```bash
-docker compose up -d                 # PostgreSQL
+docker compose up -d                 # PostgreSQL, Redis, Kafka, Mailpit
 
-cd backend && npm run start:dev      # API on http://localhost:3000/api/v1
+cd backend && npm run start:dev      # API and worker in one process, http://localhost:3000/api/v1
 
 cd frontend && npm run dev           # UI  on http://localhost:5173
 ```
@@ -84,13 +84,41 @@ exactly as Nginx will provide in production. That is why the API configures no
 CORS: there is no cross-origin request to permit, and CORS only ever relaxes the
 browser's same-origin policy.
 
+## Running in containers
+
+Development runs on the host as above. The production images (Phase 10) run
+beside the same infrastructure under Compose profiles, so a plain
+`docker compose up -d` never starts them.
+
+```bash
+docker compose up -d --wait api worker   # migrate runs first; API on http://127.0.0.1:3001/api/v1
+docker compose run --rm seed-admin       # create or promote the ADMIN from .env
+
+docker compose down api worker migrate seed-admin   # before a plain `docker compose down`
+```
+
+- One backend image runs as two processes: `api` serves HTTP only and never
+  connects to Kafka; `worker` runs every BullMQ worker, job schedule, Kafka
+  consumer and the outbox relay. `migrate` applies pending migrations and exits,
+  and both wait for it.
+- `api` publishes on `3001`, so `npm run start:dev` can keep `3000`. To use the
+  UI against the container: `API_TARGET=http://localhost:3001 npm run dev` from
+  `frontend/`.
+- The containers get their variables from `compose.yaml`, which reads the root
+  `.env`; nothing is baked into the image.
+- `docker compose down` alone skips the profiled services but removes their
+  network, and a stopped `api` then fails to start with "network not found".
+- The frontend image only builds `dist/` (`docker build --target dist` in
+  `frontend/`); Nginx serves it from Phase 11.
+
 ## API
 
 All routes are under `/api/v1`.
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| `GET` | `/health` | none | Liveness plus database connectivity |
+| `GET` | `/health` | none | Readiness: `503` when the database is down, `degraded` when Redis is |
+| `GET` | `/health/live` | none | Liveness: touches no dependency |
 | `POST` | `/auth/register` | none | Create an account. `201`, or `409` if the email is taken |
 | `POST` | `/auth/login` | none | `200` with `{ accessToken, expiresIn }`, plus the refresh cookie |
 | `POST` | `/auth/refresh` | refresh cookie | Rotate the refresh token, return a new access token |
@@ -117,8 +145,8 @@ Run from `backend/`:
 | --- | --- |
 | `npm run start:dev` | API with watch mode |
 | `npm run build` | Compile to `dist/` |
-| `npm test` | Unit tests (101) |
-| `npm run test:e2e` | End-to-end tests (367). **Needs Docker running**; starts its own Postgres, Redis, Kafka and Mailpit |
+| `npm test` | Unit tests (102) |
+| `npm run test:e2e` | End-to-end tests (373). **Needs Docker running**; starts its own Postgres, Redis, Kafka and Mailpit |
 | `npm run test:cov` / `npm run test:e2e:cov` | The same with a coverage report in `coverage/` |
 | `npm run lint` | oxlint |
 | `npm run typecheck` | Type-check the app |
