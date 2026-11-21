@@ -1,6 +1,6 @@
 # Phase 10: Containerization
 
-Status: **slices 1 to 4 done (2026-11-15, 2026-11-21).** Slice 5 is still the plan below.
+Status: **slices 1 to 5 done (2026-11-15, 2026-11-21).** The phase close below is what remains.
 
 Goal: the backend runs from one production image as two processes (API and worker), next to the
 existing infrastructure in Compose, with health checks that tell alive from ready. The frontend gets
@@ -47,7 +47,7 @@ explains the ones it uses, in a few lines.
    starts every worker, scheduler and consumer.
 7. ~~**`argon2` is in dependencies but nothing imports it.**~~ Closed by slice 1. A native module
    in the image for nothing.
-8. **No production build path for the frontend** outside the host.
+8. ~~**No production build path for the frontend**~~ Closed by slice 5. Outside the host.
 
 ## 3. Decisions (to approve)
 
@@ -63,7 +63,7 @@ explains the ones it uses, in a few lines.
 
 D5 and D7 were approved and built in slice 1 (2026-11-15), D3 in slice 2 (2026-11-21), D1 (refined:
 `main.ts` stays all-in-one) and D2 in slice 3 (2026-11-21), D6 in slice 4 (2026-11-21) for the API
-only: the worker's half moves to Phase 12. D4 is confirmed at the slice that needs it.
+only: the worker's half moves to Phase 12, and D4 in slice 5 (2026-11-21).
 
 Effect of D2: the API never connects to Kafka, so a Kafka outage no longer delays API boot by about
 three minutes. The delay moves to the worker, where nobody waits on it.
@@ -340,9 +340,54 @@ Verified:
 - Postgres back: `api` healthy again after 11 s, the same process (`uptimeSeconds: 77`), its pool
   reconnected on its own. The worker rode out the outage without a restart.
 
-**Slice 5: frontend production build**
-- Create `frontend/Dockerfile` (build stage only, D4) and `frontend/.dockerignore`.
-- Verify: the build stage produces the same `dist/` as a host build.
+**Slice 5: frontend production build. Done (2026-11-21).**
+
+Built: `frontend/Dockerfile` with a `build` stage (`npm ci`, then `npm run build`, which is
+`tsc -b && vite build`) and a `dist` stage `FROM scratch` holding only the built files, and an
+allowlist `frontend/.dockerignore`.
+
+Decided in this slice (D4), approved 2026-11-21:
+- **Build only; nothing serves the files before Phase 11.** Nginx is Phase 11; the Vite proxy
+  exists only in the dev server, so without a proxy the browser cannot reach `/api` on the same
+  origin; `vite preview` is not a production server; and a Node static server would be a new
+  dependency for nothing. Phase 11 adds a `FROM nginx` stage that copies this `dist`.
+- **A `dist` stage `FROM scratch`**, so BuildKit's `local` exporter can write exactly the built
+  files to the host for comparison.
+- **The same base image as the backend**, `node:24.22.1-trixie-slim`.
+- **`playwright.config.ts` and `e2e/` are in the build context**, because `tsconfig.node.json`
+  includes them and `tsc -b` checks them. Without them the image would type-check less than the
+  host and pass a build the host fails. Only the `build` stage sees them.
+- **Configuration is fixed at build time, and there is none.** Vite inlines `import.meta.env` into
+  the bundle; the frontend reads no `VITE_` variable and calls the API by the relative `/api`, so
+  one `dist` works in every environment. A `VITE_API_URL` added later would make the image
+  environment-specific.
+- **Why the allowlist matters here:** Vite 8 builds with rolldown and lightningcss, both native.
+  The local `node_modules` holds their `win32-x64-msvc` builds; the lockfile has the
+  `linux-x64-gnu` and `linux-arm64-gnu` ones, which `npm ci` in the image picks.
+
+Verified:
+- The image build took 22 s with no npm warnings: no frontend package runs an install script on
+  Linux (`fsevents` is macOS only, and Playwright downloads no browsers on install).
+- The exported `dist` is byte-identical to a host build (sha256 of all four files), although the
+  image runs Node 24.22.1 and the host 24.19.0: 373 kB in all, no source maps, no `.env`.
+- Seen failing: a temporary file with a type error made the image build stop at `error TS2322`
+  with exit code 1.
+- `npm audit` finds nothing in the packages that end up in `dist` (react, react-dom,
+  react-router).
+- D4's other half, the Vite dev server on the host in front of the API container
+  (`API_TARGET=http://localhost:3001`): `/` served `index.html`, `/api/v1/health` came from the
+  container, and register, login (the refresh cookie arrived `HttpOnly; Secure; SameSite=Strict`
+  through the proxy) and `/auth/me` all passed. This is the browser path slice 1 left unexercised,
+  driven with curl, not a browser.
+
+Findings:
+- **The two high `npm audit` advisories in `frontend/`** (open since Phase 8) are in build and dev
+  tools, not in `dist`. The six on `vite` 8.2.0 to 8.2.3 concern the dev server (`launch-editor`
+  on Windows, custom middleware, `server.fs`), which this project runs on the host; the one on
+  `source-map-js` is a denial of service when processing source maps. Fixed from `vite` 8.2.4;
+  not bumped in this slice.
+- **Stopping a backgrounded `npx vite` left Vite running**: `npx` starts it as a child process, and
+  stopping the wrapper did not stop the child, which kept port 5173 until it was ended by its pid.
 
 **Close**
 - Update `CLAUDE.md` (environment rules, phase status), `README.md` (how to run the containers),

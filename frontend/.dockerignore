@@ -1,0 +1,14 @@
+# Allowlist: everything stays out of the build context unless named below.
+*
+!package.json
+!package-lock.json
+!index.html
+!tsconfig.json
+!tsconfig.app.json
+!tsconfig.node.json
+!vite.config.ts
+# tsc -b checks these too, so the image builds exactly as the host does.
+!playwright.config.ts
+!e2e
+!public
+!src
