@@ -1,6 +1,6 @@
 # Phase 10: Containerization
 
-Status: **slices 1 and 2 done (2026-11-15, 2026-11-21).** Slices 3 to 5 are still the plan below.
+Status: **slices 1 to 3 done (2026-11-15, 2026-11-21).** Slices 4 and 5 are still the plan below.
 
 Goal: the backend runs from one production image as two processes (API and worker), next to the
 existing infrastructure in Compose, with health checks that tell alive from ready. The frontend gets
@@ -30,7 +30,8 @@ explains the ones it uses, in a few lines.
 
 1. ~~**No image.**~~ Closed by slice 1. No `Dockerfile` or `.dockerignore`. The local
    `node_modules` holds Windows builds of the native modules and must never enter the build context.
-2. **One process does everything.** `AppModule` loads HTTP and all background work together:
+2. ~~**One process does everything.**~~ Closed by slice 3. `AppModule` loads HTTP and all
+   background work together:
    - `queue.module.ts`: maintenance worker, hourly token purge
    - `outbox.module.ts`: relay worker, relay every second, hourly purge
    - `reservation.module.ts`: expiry worker, sweep every minute, `reservation-expiry` consumer
@@ -42,8 +43,8 @@ explains the ones it uses, in a few lines.
    devDependencies, and `knexfile.cjs` requires `../.env`.
 5. **One health endpoint.** `GET /api/v1/health` checks Postgres and Redis. Nothing answers "is the
    process alive" without touching a dependency.
-6. **`seed-admin.ts` boots the whole `AppModule`**, so while it runs it also starts every worker,
-   scheduler and consumer.
+6. ~~**`seed-admin.ts` boots the whole `AppModule`**~~ Closed by slice 3. While it runs it also
+   starts every worker, scheduler and consumer.
 7. ~~**`argon2` is in dependencies but nothing imports it.**~~ Closed by slice 1. A native module
    in the image for nothing.
 8. **No production build path for the frontend** outside the host.
@@ -60,8 +61,9 @@ explains the ones it uses, in a few lines.
 | D6 | Health checks | Keep `GET /api/v1/health` as readiness (unchanged); add `GET /api/v1/health/live`, which touches no dependency. The worker has no HTTP server; Compose restarts it when it exits | A small internal health port in the worker |
 | D7 | Unused `argon2` | Remove it | Keep it |
 
-D5 and D7 were approved and built in slice 1 (2026-11-15), D3 in slice 2 (2026-11-21). D1, D2, D4
-and D6 are confirmed at the slice that needs them.
+D5 and D7 were approved and built in slice 1 (2026-11-15), D3 in slice 2 (2026-11-21), D1 (refined:
+`main.ts` stays all-in-one) and D2 in slice 3 (2026-11-21). D4 and D6 are confirmed at the slice
+that needs them.
 
 Effect of D2: the API never connects to Kafka, so a Kafka outage no longer delays API boot by about
 three minutes. The delay moves to the worker, where nobody waits on it.
@@ -209,16 +211,85 @@ Findings:
 - **Compose builds the shared image once per service.** BuildKit dedupes the identical steps, so
   the second build costs nothing.
 
-**Slice 3: API and worker split**
-- Create `backend/src/worker.ts` and the two root modules (D1).
-- Edit the five modules listed in section 2, item 2: background providers leave the HTTP modules.
-- Edit `src/scripts/seed-admin.ts` to load only what it needs, then run it from the image as a
-  one-off (moved here from slice 2).
-- Edit `test/create-test-app.ts` to boot both halves, so suites keep their in-process workers.
-- Edit `compose.yaml`: the `worker` service.
-- Verify: the e2e suite is green; across the two containers a reservation expires, the outbox
-  reaches Kafka, the sales view updates and a reset email lands in Mailpit; the API serves at once
-  with Kafka stopped.
+**Slice 3: API and worker split. Done (2026-11-21).**
+
+Built: five background modules beside their feature modules, three root modules, two container
+entry files, a static guard test, a minimal seed module, and the `worker` and `seed-admin` services.
+`test/create-test-app.ts` is unchanged: it boots `AppModule`, which is both halves.
+
+Decided in this slice (W1 to W7 in the conversation), approved 2026-11-21:
+- **What is split is the trigger, not the logic.** `ReservationService`, `PasswordResetService`,
+  `OutboxService` and `UsersService` serve both processes. The API holds what an HTTP request
+  starts (controllers, guards, throttler, cache); the worker holds what a job, a clock or a Kafka
+  message starts.
+- **Background modules beside their feature modules; no class moved.** `MaintenanceModule` (from
+  `QueueModule`, which keeps only the BullMQ root), `OutboxRelayModule` (from `OutboxModule`, which
+  keeps only `OutboxService`), `ReservationExpiryModule` (processor, scheduler, consumer and queue,
+  from `ReservationModule`), `TicketSalesModule` (the projector, from `SalesModule`) and
+  `PasswordResetWorkerModule` (the processor; the queue stays in `AuthModule`, where the API adds to
+  it). A processor finds its queue anywhere in the application: `@nestjs/bullmq` looks it up with
+  `strict: false`.
+- **Three roots.** `CoreModule` (configuration, database, BullMQ root); `ApiModule` (core plus
+  Redis, cache, throttler, health, the HTTP modules, and the global pipe, filter and guard);
+  `WorkerModule` (core plus the five background modules). `AppModule` imports both.
+- **D1, refined: `main.ts` stays all-in-one** for `start:dev`, the e2e suite and the browser tests;
+  the containers run `api.ts` and `worker.ts`. `main.ts` and `api.ts` share `startHttpServer`, so
+  the API container boots exactly as development does. Rejected: `main.ts` as the API and two
+  processes in development, because two Nest watchers delete each other's `dist/`, and the browser
+  tests would need the worker too.
+- **D2 as planned.** The worker runs the five BullMQ workers, the four job schedules, both
+  consumers and the relay. The API writes outbox rows in its own transactions, queues
+  password-reset jobs, and never imports `KafkaModule`.
+- **One environment and one validation for both processes, for now** (`x-backend-env` in
+  `compose.yaml`). Gap recorded: the worker receives `JWT_SECRET`, because `AuthModule`, needed for
+  the purges, registers `JwtModule`; the API receives Kafka and SMTP settings it never uses.
+  Closing it takes two validation classes and a lighter `AuthModule`.
+- **`api` waits only for `migrate`, Postgres and Redis**; the worker also waits for Kafka and
+  Mailpit.
+- **`seed-admin.ts` boots `SeedModule`** (core, `UsersModule`, `PasswordService`) instead of
+  `AppModule`, and runs from the image as `docker compose run --rm seed-admin`, in its own `seed`
+  profile, with `ADMIN_*` added to the shared variables.
+
+Verified:
+- Typecheck, lint, 101 unit tests and the build. The e2e suite on the final code: 27 files, 372 of
+  372 in 439 s (367 plus the split test's five cases).
+- `test/process-split.e2e-spec.ts` is static: it walks the module declarations and opens no
+  connection. The API reaches none of the 11 background classes and no `WorkerHost` or
+  `KafkaEventConsumer` subclass; the worker reaches all 11; every root registers the entities its
+  relations point to. Seen failing against a broken split (`SalesModule` back to its old imports,
+  `MaintenanceModule` dropped from the worker) and against the real entity defect below.
+- Containers, with `RESERVATION_TTL_MINUTES=1` for the run only: `migrate` exited 0; the API log
+  mentions no Kafka, processor, consumer or schedule; both consumer groups have exactly one member,
+  the worker (`172.21.0.6`), holding all 3 partitions.
+- Through the API container, a reservation and a confirmation. The worker's relay published all
+  three outbox rows with 0 attempts, its consumer queued `expire-<id>`, its projector raised the
+  sales row from 1 to 2 tickets, and its processor sent the reset email, found in Mailpit. The held
+  reservation expired 4 s after `expires_at`, its ticket came back (297 to 298), and
+  `reservation.expired` was published.
+- With Kafka stopped, a restarted API served after 3.8 s (176 s before the split). The worker
+  logged broker failures and rejoined both groups about 15 s after Kafka came back, without a
+  restart.
+- `docker compose stop worker` took 0.9 s with exit code 0, and both groups were `Empty` at once.
+- `docker compose run --rm seed-admin` ran `migrate` first, then printed `Promoted
+  admin@example.com to ADMIN`, exit 0, and left no container.
+- `node dist/main.js` on the host still boots both halves (health 200).
+
+Findings:
+- **An entity's relation target must be registered wherever the entity is.** `autoLoadEntities`
+  registers only what the loaded modules' `forFeature` calls name. The worker loaded `User` and
+  `TicketType` without `OrganizationModule` and `EventModule`, and TypeORM refused to start:
+  `Entity metadata for User#organization was not found`. The e2e suite cannot see this, because
+  `AppModule` loads everything. `UsersModule` now registers `Organization` and `ReservationModule`
+  registers `Event`, and the split test checks the rule for every root.
+- **A dependency in an inactive profile does not exist.** `docker compose run seed-admin` failed
+  with `no such service: migrate`, because naming a service enables its own profile only.
+  `migrate` is in both `app` and `seed`.
+- **The worker connects to Kafka as `event-ticketing-api`.** `kafkaConfig.clientId` was fixed when
+  there was one process, so the broker lists the worker under the API's name. Not changed here.
+- **Availability read through the API lags the database by up to 10 s**, the event detail's cache
+  TTL. Expected; the inventory checks read the database.
+- The broken worker exited with code 1 after TypeORM's retries and, with no restart policy, stayed
+  down where it could be seen.
 
 **Slice 4: alive and ready**
 - Edit `src/health/health.controller.ts` (D6), `test/health.e2e-spec.ts`, and the public list in
@@ -237,9 +308,11 @@ Findings:
 
 ## 5. Risks
 
-- `start:dev` and the `api` container can run together (ports 3000 and 3001). Until slice 3 both
-  run every worker, scheduler and consumer against the same Redis and Kafka. That is safe because
-  schedulers use fixed ids and consumer groups split partitions, and slice 1 observed it.
+- `start:dev` (all-in-one) and the containers can run together (ports 3000 and 3001). The dev
+  process and the worker container then share jobs and partitions, which schedulers with fixed ids
+  and consumer groups make safe; slice 1 observed it.
+- Two processes hold two connection pools: 2 × `DB_POOL_MAX` is 20 of Postgres's default 100, and
+  Phase 11's second API replica makes it 30.
 - ~~`env_file: .env` would hand every container all of `.env`~~, including `ADMIN_PASSWORD`, which
   the API never reads. Resolved in slice 1 by listing variables per service.
 - `docker inspect` shows every injected variable in plain text, `JWT_SECRET` included. Secrets

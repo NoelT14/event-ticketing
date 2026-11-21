@@ -1,6 +1,6 @@
 # Development infrastructure, plus the backend image under the "app" profile (Phase 10).
 # `docker compose up -d` starts infrastructure only; development still runs on the host.
-# Run `docker compose down api migrate` before `docker compose down`: a plain down skips profiled services but removes their network.
+# Run `docker compose down api worker migrate seed-admin` before `docker compose down`: a plain down skips profiled services but removes their network.
 name: event-ticketing
 
 # Shared by every service run from the backend image.
@@ -13,6 +13,38 @@ x-backend: &backend
     - ALL
   security_opt:
     - no-new-privileges:true
+
+# Every variable the backend validates at boot; both processes share one validation for now. NODE_ENV comes from the image.
+x-backend-env: &backend-env
+  # Inside the Compose network: service names and container ports.
+  PORT: "3000"
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  KAFKA_BROKERS: kafka:29092
+  SMTP_HOST: mailpit
+  SMTP_PORT: "1025"
+  # From the root .env.
+  POSTGRES_USER: ${POSTGRES_USER}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+  POSTGRES_DB: ${POSTGRES_DB}
+  DB_POOL_MAX: ${DB_POOL_MAX}
+  DB_LOGGING: ${DB_LOGGING}
+  JWT_SECRET: ${JWT_SECRET}
+  JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS}
+  REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS}
+  STARTING_CREDITS: ${STARTING_CREDITS}
+  RESERVATION_TTL_MINUTES: ${RESERVATION_TTL_MINUTES}
+  CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS}
+  CACHE_DETAIL_TTL_SECONDS: ${CACHE_DETAIL_TTL_SECONDS}
+  CACHE_MISSING_TTL_SECONDS: ${CACHE_MISSING_TTL_SECONDS}
+  RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS}
+  RATE_LIMIT_MAX: ${RATE_LIMIT_MAX}
+  RATE_LIMIT_AUTH_MAX: ${RATE_LIMIT_AUTH_MAX}
+  MAIL_FROM: ${MAIL_FROM}
+  FRONTEND_URL: ${FRONTEND_URL}
+  PASSWORD_RESET_TTL_MINUTES: ${PASSWORD_RESET_TTL_MINUTES}
 
 services:
   postgres:
@@ -117,6 +149,8 @@ services:
 
   migrate:
     <<: *backend
+    # In both profiles: running seed-admin enables only "seed", and a dependency must exist there too.
+    profiles: ["app", "seed"]
     # One-off: applies pending migrations and exits, with the same command as `npm run db:up`.
     command: ["node", "node_modules/knex/bin/cli.js", "--knexfile", "knexfile.cjs", "migrate:latest"]
     depends_on:
@@ -131,6 +165,22 @@ services:
 
   api:
     <<: *backend
+    # HTTP only: it never connects to Kafka or sends mail, so it waits for neither.
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment: *backend-env
+    ports:
+      # 3001 on the host, so start:dev can keep 3000.
+      - "127.0.0.1:3001:3000"
+
+  worker:
+    <<: *backend
+    command: ["node", "dist/worker.js"]
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -142,40 +192,20 @@ services:
         condition: service_healthy
       mailpit:
         condition: service_healthy
-    # Explicit list: the container gets only what the API validates at boot. NODE_ENV comes from the image.
+    environment: *backend-env
+
+  seed-admin:
+    <<: *backend
+    # Its own profile, so starting the app never re-runs it: `docker compose run --rm seed-admin`.
+    profiles: ["seed"]
+    command: ["node", "dist/scripts/seed-admin.js"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     environment:
-      # Inside the Compose network: service names and container ports.
-      PORT: "3000"
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: "5432"
-      REDIS_HOST: redis
-      REDIS_PORT: "6379"
-      KAFKA_BROKERS: kafka:29092
-      SMTP_HOST: mailpit
-      SMTP_PORT: "1025"
-      # From the root .env.
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
-      DB_POOL_MAX: ${DB_POOL_MAX}
-      DB_LOGGING: ${DB_LOGGING}
-      JWT_SECRET: ${JWT_SECRET}
-      JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS}
-      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS}
-      STARTING_CREDITS: ${STARTING_CREDITS}
-      RESERVATION_TTL_MINUTES: ${RESERVATION_TTL_MINUTES}
-      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS}
-      CACHE_DETAIL_TTL_SECONDS: ${CACHE_DETAIL_TTL_SECONDS}
-      CACHE_MISSING_TTL_SECONDS: ${CACHE_MISSING_TTL_SECONDS}
-      RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS}
-      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX}
-      RATE_LIMIT_AUTH_MAX: ${RATE_LIMIT_AUTH_MAX}
-      MAIL_FROM: ${MAIL_FROM}
-      FRONTEND_URL: ${FRONTEND_URL}
-      PASSWORD_RESET_TTL_MINUTES: ${PASSWORD_RESET_TTL_MINUTES}
-    ports:
-      # 3001 on the host, so start:dev can keep 3000.
-      - "127.0.0.1:3001:3000"
+      <<: *backend-env
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
 
 volumes:
   postgres_data:

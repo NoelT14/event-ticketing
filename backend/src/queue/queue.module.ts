@@ -2,10 +2,6 @@ import { Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bullmq';
 import { ConfigModule, type ConfigType } from '@nestjs/config';
 import { redisConfig } from '../config/redis.config.js';
-import { AuthModule } from '../auth/auth.module.js';
-import { MAINTENANCE_QUEUE } from './queue.constants.js';
-import { MaintenanceProcessor } from './maintenance.processor.js';
-import { MaintenanceScheduler } from './maintenance.scheduler.js';
 
 @Module({
   imports: [
@@ -24,9 +20,6 @@ import { MaintenanceScheduler } from './maintenance.scheduler.js';
         },
       }),
     }),
-    BullModule.registerQueue({ name: MAINTENANCE_QUEUE }),
-    AuthModule,
   ],
-  providers: [MaintenanceProcessor, MaintenanceScheduler],
 })
 export class QueueModule {}

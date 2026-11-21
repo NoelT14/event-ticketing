@@ -1,15 +1,15 @@
 import { NestFactory } from '@nestjs/core';
-import { AppModule } from '../app.module.js';
 import { MIN_PASSWORD_LENGTH } from '../auth/password-policy.js';
 import { PasswordService } from '../auth/password.service.js';
 import { requiredEnv } from '../config/required-env.js';
 import { Role } from '../users/role.js';
 import { UsersService } from '../users/users.service.js';
+import { SeedModule } from './seed.module.js';
 
 async function main(): Promise<void> {
   // Context first: ConfigModule is what loads the root .env into process.env,
   // so ADMIN_EMAIL does not exist until after this line.
-  const context = await NestFactory.createApplicationContext(AppModule, {
+  const context = await NestFactory.createApplicationContext(SeedModule, {
     logger: ['error', 'warn'],
   });
 

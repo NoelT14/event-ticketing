@@ -13,7 +13,6 @@ import { AuthService } from './auth.service.js';
 import { JwtAuthGuard } from './jwt-auth.guard.js';
 import { PasswordResetToken } from './password-reset-token.entity.js';
 import { PASSWORD_RESET_QUEUE } from './password-reset.constants.js';
-import { PasswordResetProcessor } from './password-reset.processor.js';
 import { PasswordResetService } from './password-reset.service.js';
 import { PasswordService } from './password.service.js';
 import { RefreshToken } from './refresh-token.entity.js';
@@ -52,7 +51,6 @@ import { RolesGuard } from './roles.guard.js';
     AccessTokenService,
     RefreshTokenService,
     PasswordResetService,
-    PasswordResetProcessor,
     JwtAuthGuard,
     RolesGuard,
   ],
