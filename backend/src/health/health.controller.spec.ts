@@ -61,4 +61,13 @@ describe('HealthController', () => {
       cache: 'up',
     });
   });
+
+  it('answers live without touching either dependency, even when both are down', () => {
+    stubs.dataSource.query.mockRejectedValue(new Error('ECONNREFUSED'));
+    stubs.redis.ping.mockRejectedValue(new Error('ECONNREFUSED'));
+
+    expect(health.live()).toMatchObject({ status: 'ok' });
+    expect(stubs.dataSource.query).not.toHaveBeenCalled();
+    expect(stubs.redis.ping).not.toHaveBeenCalled();
+  });
 });

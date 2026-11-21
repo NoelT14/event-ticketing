@@ -177,9 +177,18 @@ services:
     ports:
       # 3001 on the host, so start:dev can keep 3000.
       - "127.0.0.1:3001:3000"
+    # Readiness: depends_on, the wait option of `up` and `docker ps` all ask "can it serve?".
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/v1/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+      start_interval: 1s
 
   worker:
     <<: *backend
+    # No healthcheck: it serves no traffic, and nothing acts on liveness before Phase 12's restart policy.
     command: ["node", "dist/worker.js"]
     depends_on:
       migrate:

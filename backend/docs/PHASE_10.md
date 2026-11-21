@@ -1,6 +1,6 @@
 # Phase 10: Containerization
 
-Status: **slices 1 to 3 done (2026-11-15, 2026-11-21).** Slices 4 and 5 are still the plan below.
+Status: **slices 1 to 4 done (2026-11-15, 2026-11-21).** Slice 5 is still the plan below.
 
 Goal: the backend runs from one production image as two processes (API and worker), next to the
 existing infrastructure in Compose, with health checks that tell alive from ready. The frontend gets
@@ -41,8 +41,8 @@ explains the ones it uses, in a few lines.
    `127.0.0.1:9092`, so a container is told to connect to itself.
 4. ~~**Migrations cannot run from the image.**~~ Closed by slice 2. `knex` and `dotenv` are
    devDependencies, and `knexfile.cjs` requires `../.env`.
-5. **One health endpoint.** `GET /api/v1/health` checks Postgres and Redis. Nothing answers "is the
-   process alive" without touching a dependency.
+5. ~~**One health endpoint.**~~ Closed by slice 4. `GET /api/v1/health` checks Postgres and Redis.
+   Nothing answers "is the process alive" without touching a dependency.
 6. ~~**`seed-admin.ts` boots the whole `AppModule`**~~ Closed by slice 3. While it runs it also
    starts every worker, scheduler and consumer.
 7. ~~**`argon2` is in dependencies but nothing imports it.**~~ Closed by slice 1. A native module
@@ -62,8 +62,8 @@ explains the ones it uses, in a few lines.
 | D7 | Unused `argon2` | Remove it | Keep it |
 
 D5 and D7 were approved and built in slice 1 (2026-11-15), D3 in slice 2 (2026-11-21), D1 (refined:
-`main.ts` stays all-in-one) and D2 in slice 3 (2026-11-21). D4 and D6 are confirmed at the slice
-that needs them.
+`main.ts` stays all-in-one) and D2 in slice 3 (2026-11-21), D6 in slice 4 (2026-11-21) for the API
+only: the worker's half moves to Phase 12. D4 is confirmed at the slice that needs it.
 
 Effect of D2: the API never connects to Kafka, so a Kafka outage no longer delays API boot by about
 three minutes. The delay moves to the worker, where nobody waits on it.
@@ -291,12 +291,54 @@ Findings:
 - The broken worker exited with code 1 after TypeORM's retries and, with no restart policy, stayed
   down where it could be seen.
 
-**Slice 4: alive and ready**
-- Edit `src/health/health.controller.ts` (D6), `test/health.e2e-spec.ts`, and the public list in
-  `test/security.e2e-spec.ts`.
-- Edit `compose.yaml`: container healthchecks call readiness. Compose itself never restarts an
-  unhealthy container; `live` is for a supervisor that would.
-- Verify: with Postgres stopped, ready answers 503 and live 200.
+**Slice 4: alive and ready. Done (2026-11-21).**
+
+Built: `GET /api/v1/health/live`, a unit and an e2e case for it, its entry in the security suite's
+public list, and a healthcheck on the `api` service.
+
+The two questions:
+- **Liveness, "is the process itself working?"**, answers while the process can and touches no
+  dependency. Its reader is a supervisor that restarts what fails it. If it checked Postgres, a
+  database outage would restart every API replica, which fixes nothing and adds load just as the
+  database comes back.
+- **Readiness, "can this instance take traffic?"**, is the existing `GET /api/v1/health`: Postgres
+  down answers 503, Redis down answers 200 `degraded` (the Phase 5 decision).
+- **Compose never restarts an unhealthy container**; `restart:` reacts only to an exit. Its readers
+  of a healthcheck are `depends_on: service_healthy`, the wait option of `docker compose up` and
+  `docker ps`, and all three ask "can it serve?". So the Compose healthcheck calls readiness, and
+  liveness waits for a supervisor that reads it.
+
+Decided in this slice (H1 to H6 in the conversation), approved 2026-11-21:
+- **`/health` stays readiness, unchanged, and `/health/live` is added** (D6). Playwright's web
+  server waits on `/health`, so it keeps its name.
+- **Still hand-written, not `@nestjs/terminus`:** two dependencies and two endpoints in about ten
+  lines.
+- **The healthcheck lives in `compose.yaml` per service, not as a `HEALTHCHECK` in the image.** The
+  same image runs the worker, `migrate` and `seed-admin`, which serve no HTTP; a `HEALTHCHECK` in
+  the image would mark the worker unhealthy forever.
+- **The check is `node -e` with `fetch`.** The slim image has no `curl`, and adding a package for
+  one probe is not worth it.
+- **No healthcheck on the worker, a correction to D6.** D6 had Compose restart the worker when it
+  exits, but slice 1 left restart policies to Phase 12. The worker takes no traffic, so readiness
+  means nothing for it, and nothing in Compose reads its liveness today. Its health moves to
+  Phase 12 with the restart policy. Rejected for now: a heartbeat file (needs a `tmpfs` beside
+  `read_only`) and a small HTTP port, both code for a signal no one reads yet.
+- **Timings:** `interval: 10s`, `timeout: 3s`, `retries: 3`, so an API that cannot serve turns
+  unhealthy in about 30 s; `start_period: 15s` with `start_interval: 1s`, so during start it is
+  probed every second and the wait option does not sit out a full interval.
+
+Verified:
+- Typecheck, lint, 102 unit tests and the build; the e2e suite, 27 files and 373 of 373 in 435 s.
+- Seen failing first: the security suite reported `GET /api/v1/health/live answered 200` before the
+  route joined the public list, and the unit test failed (`expected "vi.fn()" to not be called`)
+  against a `live()` that pinged the database.
+- `docker compose up -d` with the wait option returned after 10 s, `migrate` included, with `api`
+  healthy 6 s after it started; the worker shows no health state.
+- With Postgres stopped, `/health` answered 503 and `/health/live` 200. Docker marked `api`
+  unhealthy after 39 s (failing streak 3), and the process kept running: 0 restarts, the same start
+  time. Liveness still answered 200.
+- Postgres back: `api` healthy again after 11 s, the same process (`uptimeSeconds: 77`), its pool
+  reconnected on its own. The worker rode out the outage without a restart.
 
 **Slice 5: frontend production build**
 - Create `frontend/Dockerfile` (build stage only, D4) and `frontend/.dockerignore`.

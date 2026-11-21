@@ -17,6 +17,7 @@ interface Route {
 // Anything not listed here must refuse a caller without a token.
 const PUBLIC = new Set([
   'GET /api/v1/health',
+  'GET /api/v1/health/live',
   'POST /api/v1/auth/register',
   'POST /api/v1/auth/login',
   'POST /api/v1/auth/refresh',

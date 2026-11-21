@@ -21,11 +21,12 @@ interface HealthReport {
   uptimeSeconds: number;
 }
 
-/**
- * Hand-written rather than `@nestjs/terminus`, which earns its place once there
- * are several dependencies to report on and containers need a liveness versus
- * readiness split. Today there is exactly one dependency.
- */
+interface LivenessReport {
+  status: 'ok';
+  uptimeSeconds: number;
+}
+
+// Hand-written, not @nestjs/terminus: two dependencies and two questions, alive and ready.
 @SkipThrottle()
 @Controller('health')
 export class HealthController {
@@ -38,6 +39,7 @@ export class HealthController {
     private readonly redis: Redis,
   ) { }
 
+  // Readiness: can this instance serve traffic? Compose's healthcheck asks this one.
   @Get()
   async check(): Promise<HealthReport> {
     const [database, cache] = await Promise.all([
@@ -60,6 +62,12 @@ export class HealthController {
     }
 
     return report;
+  }
+
+  // Liveness: touches no dependency, so an outage elsewhere can never fail it.
+  @Get('live')
+  live(): LivenessReport {
+    return { status: 'ok', uptimeSeconds: Math.floor(process.uptime()) };
   }
 
   private statusFrom(
