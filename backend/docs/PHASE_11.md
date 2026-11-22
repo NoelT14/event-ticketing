@@ -1,6 +1,7 @@
 # Phase 11: Nginx, reverse proxy and HTTPS
 
-Status: **plan approved 2026-11-22; slice 1 done (2026-11-22).** Slices 2 to 5 are still the plan.
+Status: **plan approved 2026-11-22; slices 1 and 2 done (2026-11-22).** Slices 3 to 5 are still the
+plan.
 
 Goal: one public entry point. Nginx serves the frontend's `dist`, proxies `/api` to two API
 replicas, ends TLS, sets the security headers, and hands the API a client address it can trust,
@@ -8,7 +9,7 @@ so the rate limiter keys on the client rather than on Nginx.
 
 ```
 Browser
-  ↓ https://localhost:8443  (http://localhost:8080 only redirects)
+  ↓ https://localhost:8443  (http://localhost:8081 only redirects)
 Nginx  (static frontend + reverse proxy, TLS ends here)
   ↓ http://api:3000, 2 replicas, round robin
 NestJS API ×2  ─┐
@@ -59,7 +60,8 @@ NestJS worker  ─┴→ PostgreSQL / Redis / Kafka   (none of them published)
 - **N3. The edge is a new `web` stage of the frontend image:** configuration and `dist` baked in,
   the certificate mounted at runtime. Rejected: a separate `nginx/` image, which splits the static
   files from their server.
-- **N4. The API loses its host port.** Only Nginx publishes, on `127.0.0.1:8080` and `:8443`.
+- **N4. The API loses its host port.** Only Nginx publishes, on `127.0.0.1:8081` and `:8443` (host
+  8080 is taken by another web server on this machine; Nginx listens on 8080 inside).
   Replicas could not share one host port anyway.
 - **N5. Trust exactly our proxy.** A fixed subnet `172.30.10.0/24`, Nginx at `172.30.10.10`, and an
   optional `TRUST_PROXY` (unset means trust nobody, as today) applied in `configureApp`. Nginx
@@ -119,98 +121,59 @@ Found for later:
   `pg_stat_activity` cannot tell the processes apart. Slice 5 counts the pools there; a fix is
   proposed then.
 
-### Slice 2: Nginx edge over HTTP
+### Slice 2: Nginx edge over HTTP. Done (2026-11-22).
 
-`frontend/nginx/default.conf` (new; it sits in Nginx's `http` context):
+Built: `frontend/nginx/default.conf`; a `web` stage at the end of `frontend/Dockerfile`, so a plain
+build produces the edge and `dist` stays exportable by target; `!nginx` in `frontend/.dockerignore`;
+and in `compose.yaml` the `web` service, the API's host port removed, `FRONTEND_URL` pointing at
+the edge, and `web` in the header's down command.
 
-```nginx
-# Docker's DNS; re-resolving follows API containers that restart with a new address.
-resolver 127.0.0.11 valid=10s ipv6=off;
+What each part of the configuration is for:
+- **`upstream` with `zone` and `resolve`, plus `resolver 127.0.0.11`.** Nginx normally resolves
+  `api` once at start; with these it keeps re-resolving through Docker's DNS, so slice 5's replicas
+  and any restarted container are followed. `keepalive` reuses connections to the API, which needs
+  `proxy_http_version 1.1` and an empty `Connection` header.
+- **`proxy_pass http://api` with no path**, so `/api/v1/...` reaches the API unchanged.
+- **`X-Forwarded-For $remote_addr`** overwrites rather than appends, so a client cannot plant an
+  address. The API does not trust the header until slice 3.
+- **`try_files $uri /index.html`** for the client-side routes of `createBrowserRouter`; `/assets/`
+  has its own `try_files $uri =404`, so a missing asset is a 404, not a page.
+- **Caching:** hashed `/assets/*` for a year, `immutable`; `index.html` `no-cache`, since it names
+  the hashed files.
+- **gzip for static files only**, to keep BREACH off API responses.
+- **`client_max_body_size 1m`** as a coarse guard; the API keeps its exact 100kb and its envelope.
+- **`web` repeats the backend's hardening by hand** (`read_only`, `cap_drop: [ALL]`,
+  `no-new-privileges`) and adds a `tmpfs` at `/tmp` for Nginx's pid and temp files. It waits for
+  the API's readiness with `depends_on: service_healthy`.
 
-upstream api {
-    zone api 64k;
-    server api:3000 resolve;
-    keepalive 16;
-}
+Verified:
+- In `nginxinc/nginx-unprivileged:1.30.6-alpine` before writing any file: uid 101, pid and temp
+  paths under `/tmp`, `conf.d` included inside `http`, `curl` present; `nginx -t` accepts the
+  configuration with `resolve` before any `api` exists, and the container starts with
+  `read_only`, a `/tmp` tmpfs, no capabilities and `no-new-privileges`. The image is 60.5 MB.
+- `/` answers 200 `text/html` with `no-cache` and `Server: nginx` without a version; `/events/abc`
+  answers `index.html`; a hashed asset comes back `immutable` and, when asked, gzip; a missing asset
+  is 404.
+- `/api/v1/health`, `/api/v1/health/live` and the API's JSON 404 pass through Nginx with the path
+  intact; nothing listens on 3001; of the app's services only `web` publishes a port.
+- A 2 MB body gets Nginx's HTML 413; a 150 kB body gets the API's JSON 413.
+- Through the edge: register 201, login with the refresh cookie on `Path=/api/v1/auth`, refresh by
+  cookie 200, a reservation paid `CONFIRMED`, and a reset email whose link starts with
+  `http://localhost:8081/reset-password`.
+- Headless Chromium loads the app through the edge: the home page lists the events and a deep link
+  opens the event with its tiers. The only console errors are the 401 of the silent refresh an
+  anonymous visitor makes on load, which the frontend does in development too.
+- No backend code changed in this slice, so the e2e suite was not re-run.
 
-server_tokens off;
-
-server {
-    listen 8080;
-    server_name localhost;
-    root /usr/share/nginx/html;
-
-    # A coarse guard; the API enforces its own 100kb limit with the JSON error envelope.
-    client_max_body_size 1m;
-
-    location /api/ {
-        proxy_pass http://api;
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
-        proxy_set_header Host $host;
-        # Overwritten, never appended: whatever the client sent is dropped at the edge.
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_connect_timeout 2s;
-        proxy_read_timeout 30s;
-    }
-
-    # Hashed names change with their content, so they can be cached for a year.
-    location /assets/ {
-        try_files $uri =404;
-        add_header Cache-Control "public, max-age=31536000, immutable";
-        gzip on;
-        gzip_types text/css application/javascript image/svg+xml;
-    }
-
-    # Client-side routes get index.html, which must never be cached.
-    location / {
-        try_files $uri /index.html;
-        add_header Cache-Control "no-cache";
-    }
-}
-```
-
-`frontend/Dockerfile`, a final stage (the default target; `dist` stays exportable):
-
-```dockerfile
-# The edge: serves dist and proxies /api. The certificate is mounted at runtime, never baked in.
-FROM nginxinc/nginx-unprivileged:1.30.6-alpine AS web
-COPY nginx/default.conf /etc/nginx/conf.d/default.conf
-COPY --from=build /app/dist /usr/share/nginx/html
-```
-
-`frontend/.dockerignore`: add `!nginx`.
-
-`compose.yaml`: remove `ports:` from `api`; in `x-backend-env`, `FRONTEND_URL: "http://localhost:8080"`;
-the header line becomes `docker compose down web api worker migrate seed-admin`; and:
-
-```yaml
-  web:
-    profiles: ["app"]
-    build:
-      context: ./frontend
-      target: web
-    image: event-ticketing-web
-    depends_on:
-      api:
-        condition: service_healthy
-    ports:
-      - "127.0.0.1:8080:8080"
-    read_only: true
-    # Nginx writes its pid and temp files here.
-    tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-```
-
-Verify: `nginx -t` inside the image first (proves `resolve`, 8080 and the `/tmp` paths); `/`, a
-deep link `/events/<id>` and `/assets/*` with their cache headers; `/api/v1/health` through Nginx
-and port 3001 closed on the host; a 2 MB body gets Nginx's 413 and a 150 kB body the API's JSON
-413; the whole flow through `http://localhost:8080`, reset link included.
+Findings:
+- **Host port 8080 is held by an Apache (`httpd.exe`) on this machine**, listening on `0.0.0.0`,
+  and Docker failed with "access a socket in a way forbidden by its access permissions". The edge
+  publishes on host 8081 instead; Nginx still listens on 8080 inside, and `FRONTEND_URL` follows
+  the host port. Windows' reserved port ranges were checked and do not include it.
+- **Docker's embedded DNS exists only on user-defined networks.** A test container on the default
+  bridge logged `recv() failed ... resolver: 127.0.0.11`; Compose's network is user-defined.
+- **A path built in Git Bash and placed inside a Node string is not converted** (`C:\c\Users\...`);
+  `cygpath -m` gives the form Node accepts.
 
 ### Slice 3: trusted forwarded headers, limiter on the client address
 

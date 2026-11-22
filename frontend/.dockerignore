@@ -7,6 +7,7 @@
 !tsconfig.app.json
 !tsconfig.node.json
 !vite.config.ts
+!nginx
 # tsc -b checks these too, so the image builds exactly as the host does.
 !playwright.config.ts
 !e2e
