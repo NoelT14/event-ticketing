@@ -11,7 +11,7 @@ a production-quality portfolio project. Explaining *why* matters as much as ship
    database, architecture, and operations tracks). Read the section for the current phase before
    starting it.
 3. `docs/PHASE_<n>.md`: the working document for a phase in progress. Holds the design reasoning
-   and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_10.md` are the completed
+   and the slice-by-slice plan. `docs/PHASE_1.md` through `docs/PHASE_11.md` are the completed
    records. `docs/PASSWORD_RESET.md`, `docs/SALES_VIEW.md` and `docs/BROWSER_TESTS.md` record the
    work done after Phase 8.
 
@@ -78,11 +78,14 @@ document, leaving the reasoning and what verified it, so the doc cannot drift fr
 - Development runs the backend and frontend on the host (`npm run start:dev`, `npm run dev`), and a
   plain `docker compose up -d` starts only infrastructure: PostgreSQL, Redis (Phase 5), Kafka
   (Phase 8) and Mailpit, which catches every email in development.
-- Since Phase 10 the backend image also runs in Compose, under profiles: `migrate`, `api` (on
-  `127.0.0.1:3001`) and `worker` in `app`, `seed-admin` in `seed`. Remove them with
-  `docker compose down api worker migrate seed-admin` before a plain `docker compose down`, which
-  skips profiled services but removes their network.
-- No Nginx before Phase 11. No separately deployed services before Phase 13.
+- The application images also run in Compose, under profiles: `migrate`, `api` (two replicas, no
+  host port), `worker` and the Nginx edge `web` in `app`, `seed-admin` in `seed`. The edge is the
+  only way in: `https://localhost:8443`, with `127.0.0.1:8081` only redirecting (host 8080 belongs
+  to another web server on this machine). It needs the certificate from
+  `frontend/nginx/generate-dev-cert.sh` once. Remove the profiled containers with
+  `docker compose down web api worker migrate seed-admin` before a plain `docker compose down`,
+  which skips profiled services but removes their network.
+- No separately deployed services before Phase 13.
 - Host is Windows 10 with PowerShell. Docker Desktop with the WSL2 backend. LF line endings are
   enforced by `.gitattributes`. Prefer packages with prebuilt Windows binaries.
 
@@ -146,6 +149,11 @@ the 0.3 footgun where `findOne({ where: { id: undefined } })` silently returned 
   builds them and they apply wherever AppModule is loaded, tests included. Everything else that
   shapes the running app (global prefix, body limits, shutdown hooks) lives in `configureApp` in
   `src/app.setup.ts`, shared by `main.ts` and the e2e tests so both run the same configuration.
+- **`trust proxy` names only the edge** (Phase 11). `TRUST_PROXY` is optional and validated at boot
+  (addresses, subnets and the `loopback`, `linklocal`, `uniquelocal` presets; never `true` or a hop
+  count); unset, `X-Forwarded-For` is ignored. Compose sets it to Nginx's fixed address
+  `172.30.10.10` on a fixed subnet, so `req.ip`, and the rate limiter keyed on it, is the client.
+  Nginx also overwrites the header rather than appending to it.
 - The filter never varies its output by environment: internals are never returned to the client,
   and the full stack always goes to the log. A "show details in development" switch is exactly the
   thing that gets left on by accident.
@@ -214,8 +222,8 @@ the 0.3 footgun where `findOne({ where: { id: undefined } })` silently returned 
 
 ### Frontend
 - Vite + React + TypeScript, minimal. Calls the API by relative path `/api/...`. The Vite dev server
-  proxies `/api` to the backend, so the browser sees one origin in dev exactly as Nginx will provide
-  in production.
+  proxies `/api` to the backend, so the browser sees one origin in dev exactly as the Nginx edge
+  does in the containers (Phase 11).
 - **No CORS.** CORS only ever *relaxes* the browser's same-origin policy; it never hardens anything.
   The proxy (and later Nginx) makes everything same-origin, so there is nothing to relax. Enabling
   it would loosen security to solve a problem we do not have. Add it only if a client is genuinely
@@ -267,6 +275,10 @@ entity's relation targets must be registered wherever the entity is loaded.
   from the migrated schema.
 - `test/security.e2e-spec.ts` reads every route from Express: a new route answers anonymous callers
   with 401 unless it is added to the public list there.
+- `test/forwarded-for.e2e-spec.ts` reads the throttler's `X-RateLimit-Remaining`: with no trusted
+  proxy the header is ignored, behind one each client gets a bucket, and a client-written leftmost
+  address never becomes the key. Each case uses a bucket nothing else touches, because a window
+  starts at a bucket's first hit.
 - `test/process-split.e2e-spec.ts` reads the module declarations without opening a connection:
   `ApiModule` must reach no background class, `WorkerModule` all of them, and every root (API,
   worker, seed) must register its entities' relation targets.
@@ -773,8 +785,50 @@ Five things worth carrying forward:
 
 Deliberately still open: the worker has no healthcheck and no service has a restart policy
 (Phase 12); one environment and one validation serve both processes, so the worker holds
-`JWT_SECRET` and the API holds Kafka and SMTP settings; the worker connects to Kafka as
-`event-ticketing-api`; `vite` 8.2.0 to 8.2.3 dev-server advisories (fixed from 8.2.4, not bumped);
+`JWT_SECRET` and the API holds Kafka and SMTP settings; ~~the worker connects to Kafka as
+`event-ticketing-api`~~ and ~~`vite` 8.2.0 to 8.2.3 dev-server advisories~~ (both closed by
+Phase 11);
 npm 11 `allowScripts` warnings over the librdkafka download; base images pinned by tag, not digest;
 manual rollback and one database user for migrator and API; two connection pools, three with
 Phase 11's replica; and the browser path to the API container driven with curl only.
+
+### PHASE 11 — complete (2026-11-23)
+
+Nginx, reverse proxy and HTTPS. `docs/PHASE_11.md` holds the code of every file; the version with
+the reasoning, findings and broken-code proofs is `git show 7904b1e:backend/docs/PHASE_11.md`.
+Committed one slice per commit as `49e5dcf`, `ed3cbbf`, `71ac8b4`, `dc80597` and `7904b1e`.
+
+Delivered and verified: the reachable production advisories fixed first (`proxy-addr` 2.0.8, whose
+critical advisory is IP spoofing through trust subnets, `body-parser` 2.4.0, `qs` 6.17.1), plus
+`vite` 8.2.4; an Nginx edge (`nginx-unprivileged` 1.30.6, a `web` stage of the frontend image,
+read-only, no capabilities) that serves `dist` with an SPA fallback and year-long caching for
+hashed assets and proxies `/api` through an upstream with `zone` and `resolve`; the API without a
+host port; `TRUST_PROXY` naming only the edge, so the rate limiter keys on the client; HTTPS on
+8443 with TLS 1.2 and 1.3, HTTP/2 and a fixed redirect from 8081; six security headers on every
+response with a self-only CSP and no HSTS on localhost; and two API replicas in round robin. 112
+unit and 376 e2e tests; every new test seen failing first; a headless browser loaded the app over
+HTTPS with no CSP violation.
+
+Five things worth carrying forward:
+- **Trust exactly the proxy you run.** Express walks `X-Forwarded-For` from the right and stops at
+  the first untrusted address; with only Nginx trusted, a client-written entry never wins, and a
+  container reaching the API directly is keyed on its own address. Measured through
+  `X-RateLimit-Remaining`: host spoofs changed nothing, a container got its own bucket, and its
+  direct calls with spoofed headers stayed in it.
+- **A location with its own `add_header` drops the server's.** The security headers live in one
+  snippet included in every `location`, and `always` puts them on error responses.
+- **HSTS covers the host name on every port.** On localhost it would force Vite's
+  `http://localhost:5173` onto HTTPS for a year, so it waits for a real domain.
+- **A stopped container's address goes silent rather than refusing.** A request that lands on a
+  replica that has just died waits out the connect timeout (2 s); in one of two outages one such
+  request got a 504 instead of a retry, inferred to be a race with re-resolution.
+- **Check every port before you claim it.** An Apache held host 8080 and Docker reported only
+  "access forbidden"; the edge moved to 8081. Docker Desktop's DNS (`127.0.0.11`) also exists only
+  on user-defined networks.
+
+Deliberately still open: `multer` 2.2.0, pinned by `@nestjs/platform-express` 12.0.1 and never
+mounted, until a Nest upgrade; 80/443, a real domain, Let's Encrypt and HSTS in Phase 12; host
+clients sharing one bucket on Docker Desktop, and the userland proxy to check on a Linux VPS; a
+shorter connect timeout or draining a replica before stopping it, with Phase 12's deploys;
+`application_name` naming the worker `event-ticketing-api`; and `API_TARGET=http://localhost:3001`
+no longer available, since the API has no host port.

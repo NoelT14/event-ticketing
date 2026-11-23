@@ -86,30 +86,37 @@ browser's same-origin policy.
 
 ## Running in containers
 
-Development runs on the host as above. The production images (Phase 10) run
-beside the same infrastructure under Compose profiles, so a plain
-`docker compose up -d` never starts them.
+Development runs on the host as above. The production images run beside the
+same infrastructure under Compose profiles, so a plain `docker compose up -d`
+never starts them.
 
 ```bash
-docker compose up -d --wait api worker   # migrate runs first; API on http://127.0.0.1:3001/api/v1
-docker compose run --rm seed-admin       # create or promote the ADMIN from .env
+bash frontend/nginx/generate-dev-cert.sh   # once, from Git Bash: a self-signed certificate for localhost
 
-docker compose down api worker migrate seed-admin   # before a plain `docker compose down`
+docker compose up -d --wait web worker     # migrate runs first; open https://localhost:8443
+docker compose run --rm seed-admin         # create or promote the ADMIN from .env
+
+docker compose down web api worker migrate seed-admin   # before a plain `docker compose down`
 ```
 
+- **Nginx (`web`) is the only way in.** It serves the frontend, proxies `/api`
+  to two API replicas in round robin, and ends TLS on `https://localhost:8443`.
+  `http://localhost:8081` only redirects there (host port 8080 is taken by
+  another web server on the development machine). The browser warns about the
+  self-signed certificate once.
 - One backend image runs as two processes: `api` serves HTTP only and never
   connects to Kafka; `worker` runs every BullMQ worker, job schedule, Kafka
   consumer and the outbox relay. `migrate` applies pending migrations and exits,
-  and both wait for it.
-- `api` publishes on `3001`, so `npm run start:dev` can keep `3000`. To use the
-  UI against the container: `API_TARGET=http://localhost:3001 npm run dev` from
-  `frontend/`.
+  and both wait for it. The API has no host port, so the Vite dev server cannot
+  point at it; develop against `npm run start:dev` as above.
+- The API trusts `X-Forwarded-For` only from Nginx (`TRUST_PROXY`), so the rate
+  limiter keys on the client. Every response carries the security headers,
+  including a self-only Content Security Policy; HSTS waits for a real domain.
 - The containers get their variables from `compose.yaml`, which reads the root
-  `.env`; nothing is baked into the image.
+  `.env`; nothing is baked into the images, and the TLS key is mounted
+  read-only from the gitignored `frontend/nginx/certs/`.
 - `docker compose down` alone skips the profiled services but removes their
-  network, and a stopped `api` then fails to start with "network not found".
-- The frontend image only builds `dist/` (`docker build --target dist` in
-  `frontend/`); Nginx serves it from Phase 11.
+  network, and a stopped container then fails to start with "network not found".
 
 ## API
 
@@ -145,8 +152,8 @@ Run from `backend/`:
 | --- | --- |
 | `npm run start:dev` | API with watch mode |
 | `npm run build` | Compile to `dist/` |
-| `npm test` | Unit tests (102) |
-| `npm run test:e2e` | End-to-end tests (373). **Needs Docker running**; starts its own Postgres, Redis, Kafka and Mailpit |
+| `npm test` | Unit tests (112) |
+| `npm run test:e2e` | End-to-end tests (376). **Needs Docker running**; starts its own Postgres, Redis, Kafka and Mailpit |
 | `npm run test:cov` / `npm run test:e2e:cov` | The same with a coverage report in `coverage/` |
 | `npm run lint` | oxlint |
 | `npm run typecheck` | Type-check the app |
@@ -272,6 +279,7 @@ is not.
 | `PORT` | API port |
 | `DB_POOL_MAX` | TypeORM connection pool size |
 | `DB_LOGGING` | `true` logs every SQL query |
+| `TRUST_PROXY` | Optional. The reverse proxy allowed to set `X-Forwarded-For`; unset in development. Compose sets Nginx's address |
 | `JWT_SECRET` | Access token signing key. Minimum 32 characters |
 | `JWT_ACCESS_TTL_SECONDS` | Access token lifetime. 60 to 3600, default 900 |
 | `REFRESH_TOKEN_TTL_DAYS` | Refresh token lifetime. 1 to 90, default 7 |

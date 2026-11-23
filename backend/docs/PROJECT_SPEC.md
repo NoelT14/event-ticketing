@@ -16,7 +16,7 @@ We will work incrementally according to the phases defined below.
 
 # Phase Status
 
-As of 2026-11-21.
+As of 2026-11-23.
 
 | Phase | Title | Status |
 |---|---|---|
@@ -31,8 +31,8 @@ As of 2026-11-21.
 | 8 | Kafka and Distributed System Concepts | Complete (2026-10-24) |
 | 9 | Testing and Testcontainers | Complete (2026-11-07) |
 | 10 | Containerization | Complete (2026-11-21) |
-| 11 | Nginx, Reverse Proxy, and HTTPS | **Next** |
-| 12 | CI/CD and VPS Deployment | Not started |
+| 11 | Nginx, Reverse Proxy, and HTTPS | Complete (2026-11-23) |
+| 12 | CI/CD and VPS Deployment | **Next** |
 | 13 | Extract One Service | Not started |
 
 Built after Phase 8, outside the numbered phases: password reset, the sales view, and browser tests.

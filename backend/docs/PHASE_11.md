@@ -1,342 +1,1121 @@
 # Phase 11: Nginx, reverse proxy and HTTPS
 
-Status: **plan approved 2026-11-22; all five slices done (2026-11-22, 2026-11-23).** The phase close
-remains.
+The code of every file the phase touched, as it is in source (2026-11-23). The lockfiles are left
+out: in `backend/`, `proxy-addr` 2.0.8, `body-parser` 2.4.0 and `qs` 6.17.1; in `frontend/`,
+`vite` 8.2.4 and `source-map-js` 1.2.2. The version with the reasoning, findings and broken-code
+proofs is `git show 7904b1e:backend/docs/PHASE_11.md`.
 
-Goal: one public entry point. Nginx serves the frontend's `dist`, proxies `/api` to two API
-replicas, ends TLS, sets the security headers, and hands the API a client address it can trust,
-so the rate limiter keys on the client rather than on Nginx.
+## 1. `compose.yaml`
 
+```yaml
+# Development infrastructure, plus the backend image under the "app" profile (Phase 10).
+# `docker compose up -d` starts infrastructure only; development still runs on the host.
+# Run `docker compose down web api worker migrate seed-admin` before `docker compose down`: a plain down skips profiled services but removes their network.
+name: event-ticketing
+
+# Shared by every service run from the backend image.
+x-backend: &backend
+  profiles: ["app"]
+  build: ./backend
+  image: event-ticketing-backend
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
+# Every variable the backend validates at boot; both processes share one validation for now. NODE_ENV comes from the image.
+x-backend-env:
+  &backend-env # Inside the Compose network: service names and container ports.
+  PORT: "3000"
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  KAFKA_BROKERS: kafka:29092
+  SMTP_HOST: mailpit
+  SMTP_PORT: "1025"
+  # From the root .env.
+  POSTGRES_USER: ${POSTGRES_USER}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+  POSTGRES_DB: ${POSTGRES_DB}
+  DB_POOL_MAX: ${DB_POOL_MAX}
+  DB_LOGGING: ${DB_LOGGING}
+  JWT_SECRET: ${JWT_SECRET}
+  JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS}
+  REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS}
+  STARTING_CREDITS: ${STARTING_CREDITS}
+  RESERVATION_TTL_MINUTES: ${RESERVATION_TTL_MINUTES}
+  CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS}
+  CACHE_DETAIL_TTL_SECONDS: ${CACHE_DETAIL_TTL_SECONDS}
+  CACHE_MISSING_TTL_SECONDS: ${CACHE_MISSING_TTL_SECONDS}
+  RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS}
+  RATE_LIMIT_MAX: ${RATE_LIMIT_MAX}
+  RATE_LIMIT_AUTH_MAX: ${RATE_LIMIT_AUTH_MAX}
+  MAIL_FROM: ${MAIL_FROM}
+  # Links in emails point at the edge; the dev .env keeps the Vite address.
+  FRONTEND_URL: "https://localhost:8443"
+  PASSWORD_RESET_TTL_MINUTES: ${PASSWORD_RESET_TTL_MINUTES}
+
+services:
+  postgres:
+    # Pinned major version. A major bump changes the on-disk format and the
+    # named volume below would refuse to start. Debian-based, not Alpine:
+    # glibc collation must match what production will use, because collation
+    # decides index ordering and ORDER BY results.
+    image: postgres:17
+    container_name: event-ticketing-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      # Bound to loopback. Without the 127.0.0.1 prefix Docker publishes on
+      # 0.0.0.0 and the database is reachable from the whole local network.
+      - "127.0.0.1:${POSTGRES_PORT}:5432"
+    volumes:
+      # Named volume, not a bind mount: bind-mounting the Postgres data
+      # directory on Windows causes permission and fsync failures.
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # $$ escapes the $ so the container's shell expands it, not Compose.
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:8-alpine
+    container_name: event-ticketing-redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --maxmemory 256mb
+      --maxmemory-policy noeviction
+      --appendonly yes
+
+    ports:
+      - "127.0.0.1:${REDIS_PORT}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  kafka:
+    # KRaft: the broker is its own controller, no ZooKeeper. Built for amd64 and arm64.
+    image: apache/kafka:4.3.2
+    container_name: event-ticketing-kafka
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: HOST://:9092,DOCKER://:29092,CONTROLLER://:9093
+      # Each listener advertises the address that works from its own side.
+      KAFKA_ADVERTISED_LISTENERS: HOST://127.0.0.1:${KAFKA_PORT},DOCKER://kafka:29092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,HOST:PLAINTEXT,DOCKER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: DOCKER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      # One broker, so every internal topic has one replica.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # The application creates its topics; a typo must not create a new one.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    ports:
+      - "127.0.0.1:${KAFKA_PORT}:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  mailpit:
+    # Catches every email the backend sends and shows it in a web page; nothing leaves the machine.
+    image: axllent/mailpit:v1.31.4
+    container_name: event-ticketing-mailpit
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SMTP_PORT}:1025"
+      - "127.0.0.1:${MAILPIT_UI_PORT}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    <<: *backend
+    # In both profiles: running seed-admin enables only "seed", and a dependency must exist there too.
+    profiles: ["app", "seed"]
+    # One-off: applies pending migrations and exits, with the same command as `npm run db:up`.
+    command:
+      [
+        "node",
+        "node_modules/knex/bin/cli.js",
+        "--knexfile",
+        "knexfile.cjs",
+        "migrate:latest",
+      ]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+
+  api:
+    <<: *backend
+    # Two replicas show load balancing; on one VM they add no availability.
+    deploy:
+      replicas: 2
+    # HTTP only: it never connects to Kafka or sends mail, so it waits for neither.
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *backend-env
+      # Only Nginx may set X-Forwarded-For.
+      TRUST_PROXY: 172.30.10.10
+
+    # Readiness: depends_on, the wait option of `up` and `docker ps` all ask "can it serve?".
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/v1/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+      start_interval: 1s
+
+  worker:
+    <<: *backend
+    # No healthcheck: it serves no traffic, and nothing acts on liveness before Phase 12's restart policy.
+    command: ["node", "dist/worker.js"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+    environment: *backend-env
+
+  web:
+    profiles: ["app"]
+    build:
+      context: ./frontend
+      target: web
+    image: event-ticketing-web
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      # Host 8081: another web server on this machine holds 8080. Nginx still listens on 8080 inside.
+      - "127.0.0.1:8081:8080"
+      - "127.0.0.1:8443:8443"
+    read_only: true
+    # Nginx writes its pid and temp files here.
+    tmpfs:
+      - /tmp
+    # Mounted, never baked into the image: the private key stays on this machine.
+    volumes:
+      - ./frontend/nginx/certs:/etc/nginx/certs:ro
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      default:
+        ipv4_address: 172.30.10.10
+
+  seed-admin:
+    <<: *backend
+    # Its own profile, so starting the app never re-runs it: `docker compose run --rm seed-admin`.
+    profiles: ["seed"]
+    command: ["node", "dist/scripts/seed-admin.js"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *backend-env
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+
+volumes:
+  postgres_data:
+  redis_data:
+  kafka_data:
+
+# A fixed subnet so the API can trust exactly one address: the edge's.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.10.0/24
 ```
-Browser
-  ↓ https://localhost:8443  (http://localhost:8081 only redirects)
-Nginx  (static frontend + reverse proxy, TLS ends here)
-  ↓ http://api:3000, 2 replicas, round robin
-NestJS API ×2  ─┐
-NestJS worker  ─┴→ PostgreSQL / Redis / Kafka   (none of them published)
+
+## 2. `frontend/nginx/default.conf`
+
+```nginx
+# Docker's DNS, present on Compose networks; re-resolving follows API containers that restart.
+resolver 127.0.0.11 valid=10s ipv6=off;
+
+upstream api {
+    zone api 64k;
+    server api:3000 resolve;
+    keepalive 16;
+}
+
+# Which replica served each request; logged, never sent to the client.
+log_format upstream '$remote_addr "$request" $status upstream=$upstream_addr $request_time';
+
+server_tokens off;
+
+server {
+    listen 8080;
+    server_name localhost;
+    # A fixed target, not $host: the redirect never goes where a client's Host header says.
+    return 301 https://localhost:8443$request_uri;
+}
+
+server {
+    listen 8443 ssl;
+    http2 on;
+    server_name localhost;
+    root /usr/share/nginx/html;
+
+    ssl_certificate /etc/nginx/certs/dev.crt;
+    ssl_certificate_key /etc/nginx/certs/dev.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    access_log /dev/stdout upstream;
+
+    # A coarse guard; the API enforces its own 100kb limit with the JSON error envelope.
+    client_max_body_size 1m;
+
+    location /api/ {
+        proxy_pass http://api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        # Overwritten, never appended: whatever the client sent is dropped at the edge.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 30s;
+        # Only idempotent requests move to the other replica; Nginx never resends a POST by default.
+        proxy_next_upstream error timeout http_502 http_503;
+        proxy_next_upstream_tries 2;
+        include /etc/nginx/snippets/security-headers.conf;
+    }
+
+    # Hashed names change with their content, so they can be cached for a year.
+    location /assets/ {
+        try_files $uri =404;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        gzip on;
+        gzip_types text/css application/javascript image/svg+xml;
+        include /etc/nginx/snippets/security-headers.conf;
+    }
+
+    # Client-side routes get index.html, which must never be cached.
+    location / {
+        try_files $uri /index.html;
+        add_header Cache-Control "no-cache";
+        include /etc/nginx/snippets/security-headers.conf;
+    }
+}
 ```
 
-## 1. Concepts, as this project meets them
+## 3. `frontend/nginx/security-headers.conf`
 
-- **Reverse proxy.** One public entry point serves the static files itself and forwards `/api/...`
-  to the API. The browser sees one origin, so there is still no CORS.
-- **Upstream.** The group of API containers Nginx spreads requests across.
-- **Forwarded headers.** Behind a proxy the API's socket peer is Nginx. Nginx passes the client in
-  `X-Forwarded-For` and the scheme in `X-Forwarded-Proto`. The API may believe them only from the
-  proxy we run; otherwise anyone can write `X-Forwarded-For: 1.2.3.4` and choose their own
-  rate-limit bucket.
-- **TLS termination.** HTTPS ends at Nginx; the hop to the API is plain HTTP inside the private
-  Docker network.
-- **Backends are not exposed.** Only Nginx publishes ports. API, Postgres, Redis and Kafka are
-  reachable only inside the network.
-- **What lets the API run twice.** It holds no state of its own: JWTs are stateless, refresh tokens
-  live in Postgres, cache and rate-limit counters in Redis. Since Phase 10 the replicas run no
-  consumers or schedules; the worker does.
-- **Connection budget.** Every process holds its own pool: 2 API replicas and 1 worker are
-  3 × `DB_POOL_MAX` (10), 30 of Postgres's default 100.
-- **Replicas on one VM show the mechanics but add no availability.** The VM, Docker and Postgres
-  remain single points of failure.
+```nginx
+# Included in every location: a location with its own add_header drops the server's.
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "DENY" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+add_header Cross-Origin-Opener-Policy "same-origin" always;
+add_header Content-Security-Policy "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+# No Strict-Transport-Security on localhost: it would force HTTPS on every localhost port (Phase 12).
+```
 
-## 2. Found before planning
+## 4. `frontend/nginx/generate-dev-cert.sh`
 
-| Area | Finding |
-|---|---|
-| Rate limiter | `@nestjs/throttler` 6.7.1 keys on `normalizeIp(req.ip)`. `req.ip` follows Express's `trust proxy`, so trusting Nginx is enough to key on the client |
-| `proxy-addr` | 2.0.7, the library behind `trust proxy`, has a critical advisory: "IP spoofing via IPv4-mapped IPv6 trust subnet" (GHSA-jqcg-44mw-7w3h). Fixed in 2.0.8, published 2026-09-15 |
-| Other production advisories | `body-parser` high (fixed 2.4.0), `multer` high (fixed 2.5.0), `qs` moderate (fixed 6.17.1); all non-breaking per `npm audit`, all published more than two weeks ago |
-| Frontend routing | `createBrowserRouter`: Nginx must answer client-side routes such as `/events/:id` with `index.html` |
-| Cookie | The refresh cookie is already `HttpOnly`, `Secure`, `SameSite=Strict`, path `/api/v1/auth` |
-| Links in email | Built from `FRONTEND_URL`, which in container mode must point at the edge |
-| Tools | `openssl` 3.2.1 ships with Git Bash |
-| Not yet verified | The Nginx image's port 8080, `/tmp` paths and support for the upstream `resolve` parameter; checked with `nginx -t` at the start of slice 2 |
+```bash
+#!/usr/bin/env bash
+# Self-signed certificate for https://localhost in development. The output is gitignored.
+set -euo pipefail
+# Git Bash would rewrite "/CN=localhost" into a Windows path.
+export MSYS_NO_PATHCONV=1
+cd "$(dirname "$0")"
+mkdir -p certs
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+  -keyout certs/dev.key -out certs/dev.crt -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+```
 
-## 3. Decisions (approved 2026-11-22)
+## 5. `frontend/Dockerfile`
 
-- **N1. Fix the production advisories before trusting any proxy** (`npm audit fix` in `backend/`),
-  and fold in two Phase 10 leftovers: the `vite` dev-server advisories and the Kafka `clientId`.
-- **N2. `nginxinc/nginx-unprivileged:1.30.6-alpine`** (stable line, 2026-10-19): runs as a non-root
-  user on 8080/8443. Alpine is fine here: no application code, no collation. Rejected: the official
-  `nginx` image, whose master process runs as root.
-- **N3. The edge is a new `web` stage of the frontend image:** configuration and `dist` baked in,
-  the certificate mounted at runtime. Rejected: a separate `nginx/` image, which splits the static
-  files from their server.
-- **N4. The API loses its host port.** Only Nginx publishes, on `127.0.0.1:8081` and `:8443` (host
-  8080 is taken by another web server on this machine; Nginx listens on 8080 inside).
-  Replicas could not share one host port anyway.
-- **N5. Trust exactly our proxy.** A fixed subnet `172.30.10.0/24`, Nginx at `172.30.10.10`, and an
-  optional `TRUST_PROXY` (unset means trust nobody, as today) applied in `configureApp`. Nginx
-  overwrites `X-Forwarded-For` with its peer, never appends. Rejected: Express's `uniquelocal`
-  preset, which trusts every private address, Docker's gateway included, so a host client could
-  spoof the header if the API were ever published again.
-- **N6. HTTPS locally with a self-signed certificate** from an `openssl` script, gitignored, mounted
-  read-only; HTTP redirects to HTTPS; TLS 1.2 and 1.3 only. **No HSTS on localhost:** HSTS covers
-  the host name on every port, so it would force `http://localhost:5173` to HTTPS for a year. It
-  comes in Phase 12 with a real domain. Rejected: mkcert (installs a root CA on Windows) and Let's
-  Encrypt (needs a public domain).
-- **N7. Body limit at the edge `1m`, a coarse guard.** The API keeps its exact 100kb and its JSON
-  error envelope; `100k` in Nginx would answer with Nginx's HTML 413 instead.
-- **N8. Security headers at the edge from one snippet included in every `location`,** because a
-  `location` with its own `add_header` drops the server's. CSP self-only. gzip for static files
-  only: compressing API responses that mix secrets with user input invites BREACH.
-- **N9. Two API replicas with `deploy.replicas: 2`.** The upstream uses `zone` and `resolve` with
-  Docker's DNS so a restarted replica's new address is picked up; `proxy_next_upstream` retries
-  only idempotent requests; the upstream address goes to the access log, never into a response
-  header.
-- **N10. `FRONTEND_URL` in Compose points at the edge;** the development `.env` is unchanged.
+```dockerfile
+FROM node:24.22.1-trixie-slim AS build
+WORKDIR /app
 
-## 4. Slices
+COPY package.json package-lock.json ./
+RUN npm ci
 
-Each slice ends in something runnable and is recorded here once verified.
+COPY index.html tsconfig.json tsconfig.app.json tsconfig.node.json vite.config.ts playwright.config.ts ./
+COPY public ./public
+COPY e2e ./e2e
+COPY src ./src
+RUN npm run build
 
-### Slice 1: dependency fixes. Done (2026-11-22).
+# Only the built files, for exporting with BuildKit's local output.
+FROM scratch AS dist
+COPY --from=build /app/dist /
 
-Changed:
-- `backend/package-lock.json`: `proxy-addr` 2.0.7 to 2.0.8, `body-parser` 2.3.0 to 2.4.0, `qs`
-  6.15.3 to 6.17.1, all within the ranges `express` 5.2.1 declares (`^2.0.7`, `^2.2.1`, `^6.14.0`).
-  Nothing else moved.
-- `frontend/package.json` and lockfile: `vite` 8.2.2 to 8.2.4, `source-map-js` 1.2.1 to 1.2.2.
-- `backend/src/config/kafka.config.ts`: `clientId` is `event-ticketing-worker`.
+# The edge: serves dist and proxies /api. The certificate is mounted at runtime, never baked in.
+FROM nginxinc/nginx-unprivileged:1.30.6-alpine AS web
+COPY nginx/default.conf /etc/nginx/conf.d/default.conf
+COPY nginx/security-headers.conf /etc/nginx/snippets/security-headers.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+```
 
-Departures from the plan, and why:
-- **`npm audit fix` crashed** inside npm (`Cannot read properties of null (reading 'edgesOut')`)
-  and changed nothing. The three packages were updated by name with `npm update`.
-- **`multer` stays on 2.2.0.** `@nestjs/platform-express` 12.0.1 pins it exactly (and `express`
-  5.2.1), so fixing it means upgrading the Nest packages; `npm audit fix` would have taken
-  `@nestjs/platform-express` 12.6.0, two days old. No route accepts uploads, so multer is never
-  mounted and its advisories cannot be reached. The Nest upgrade is left as its own step.
-- **Versions at least two weeks old, enforced by npm.** `vite` 8.2.4 (2026-10-06) is the newest 8.2
-  release past two weeks; 8.2.6 was 13 days old. A plain `npm update source-map-js` would take
-  1.2.4, three days old, so it ran with `before=2026-11-08` and took 1.2.2 (2026-09-30).
+## 6. `frontend/.dockerignore`
 
-Verified:
-- `npm audit` for the backend's production dependencies reports only `multer` (through
-  `@nestjs/platform-express`); the frontend reports 0 vulnerabilities.
-- Typecheck, lint, 102 unit tests and the build in the backend; lint and build in the frontend; the
-  e2e suite, 27 files and 373 of 373 in 530 s.
-- The backend image (346 MB) holds the three new versions and loads both native modules; the
-  frontend image's `dist` is byte-identical to a host build with `vite` 8.2.4.
+```gitignore
+# Allowlist: everything stays out of the build context unless named below.
+*
+!package.json
+!package-lock.json
+!index.html
+!tsconfig.json
+!tsconfig.app.json
+!tsconfig.node.json
+!vite.config.ts
+!nginx
+nginx/certs
+# tsc -b checks these too, so the image builds exactly as the host does.
+!playwright.config.ts
+!e2e
+!public
+!src
+```
 
-Found for later:
-- `database.module.ts` names every connection `event-ticketing-api`, worker included, so
-  `pg_stat_activity` cannot tell the processes apart. Slice 5 counts the pools there; a fix is
-  proposed then.
+## 7. `.gitignore`
 
-### Slice 2: Nginx edge over HTTP. Done (2026-11-22).
+```gitignore
+# Dependencies
+node_modules/
 
-Built: `frontend/nginx/default.conf`; a `web` stage at the end of `frontend/Dockerfile`, so a plain
-build produces the edge and `dist` stays exportable by target; `!nginx` in `frontend/.dockerignore`;
-and in `compose.yaml` the `web` service, the API's host port removed, `FRONTEND_URL` pointing at
-the edge, and `web` in the header's down command.
+# Build output
+dist/
+build/
 
-What each part of the configuration is for:
-- **`upstream` with `zone` and `resolve`, plus `resolver 127.0.0.11`.** Nginx normally resolves
-  `api` once at start; with these it keeps re-resolving through Docker's DNS, so slice 5's replicas
-  and any restarted container are followed. `keepalive` reuses connections to the API, which needs
-  `proxy_http_version 1.1` and an empty `Connection` header.
-- **`proxy_pass http://api` with no path**, so `/api/v1/...` reaches the API unchanged.
-- **`X-Forwarded-For $remote_addr`** overwrites rather than appends, so a client cannot plant an
-  address. The API does not trust the header until slice 3.
-- **`try_files $uri /index.html`** for the client-side routes of `createBrowserRouter`; `/assets/`
-  has its own `try_files $uri =404`, so a missing asset is a 404, not a page.
-- **Caching:** hashed `/assets/*` for a year, `immutable`; `index.html` `no-cache`, since it names
-  the hashed files.
-- **gzip for static files only**, to keep BREACH off API responses.
-- **`client_max_body_size 1m`** as a coarse guard; the API keeps its exact 100kb and its envelope.
-- **`web` repeats the backend's hardening by hand** (`read_only`, `cap_drop: [ALL]`,
-  `no-new-privileges`) and adds a `tmpfs` at `/tmp` for Nginx's pid and temp files. It waits for
-  the API's readiness with `depends_on: service_healthy`.
+# Secrets. .env.example is committed, .env never is.
+.env
+.env.local
+.env.*.local
+# Development TLS key and certificate (frontend/nginx/generate-dev-cert.sh).
+frontend/nginx/certs/
 
-Verified:
-- In `nginxinc/nginx-unprivileged:1.30.6-alpine` before writing any file: uid 101, pid and temp
-  paths under `/tmp`, `conf.d` included inside `http`, `curl` present; `nginx -t` accepts the
-  configuration with `resolve` before any `api` exists, and the container starts with
-  `read_only`, a `/tmp` tmpfs, no capabilities and `no-new-privileges`. The image is 60.5 MB.
-- `/` answers 200 `text/html` with `no-cache` and `Server: nginx` without a version; `/events/abc`
-  answers `index.html`; a hashed asset comes back `immutable` and, when asked, gzip; a missing asset
-  is 404.
-- `/api/v1/health`, `/api/v1/health/live` and the API's JSON 404 pass through Nginx with the path
-  intact; nothing listens on 3001; of the app's services only `web` publishes a port.
-- A 2 MB body gets Nginx's HTML 413; a 150 kB body gets the API's JSON 413.
-- Through the edge: register 201, login with the refresh cookie on `Path=/api/v1/auth`, refresh by
-  cookie 200, a reservation paid `CONFIRMED`, and a reset email whose link starts with
-  `http://localhost:8081/reset-password`.
-- Headless Chromium loads the app through the edge: the home page lists the events and a deep link
-  opens the event with its tiers. The only console errors are the 401 of the silent refresh an
-  anonymous visitor makes on load, which the frontend does in development too.
-- No backend code changed in this slice, so the e2e suite was not re-run.
+# Logs
+*.log
+npm-debug.log*
+yarn-error.log*
+logs/
 
-Findings:
-- **Host port 8080 is held by an Apache (`httpd.exe`) on this machine**, listening on `0.0.0.0`,
-  and Docker failed with "access a socket in a way forbidden by its access permissions". The edge
-  publishes on host 8081 instead; Nginx still listens on 8080 inside, and `FRONTEND_URL` follows
-  the host port. Windows' reserved port ranges were checked and do not include it.
-- **Docker's embedded DNS exists only on user-defined networks.** A test container on the default
-  bridge logged `recv() failed ... resolver: 127.0.0.11`; Compose's network is user-defined.
-- **A path built in Git Bash and placed inside a Node string is not converted** (`C:\c\Users\...`);
-  `cygpath -m` gives the form Node accepts.
+# Test output
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
 
-### Slice 3: trusted forwarded headers, limiter on the client address. Done (2026-11-23).
+# Caches
+.vite/
+*.tsbuildinfo
 
-Built: an optional `TRUST_PROXY`, validated in `env.validation.ts`, exposed as
-`appConfig.trustProxy` and applied by `configureApp` with `app.set('trust proxy', ...)`; a
-`trustProxy` option on `createTestApp`, overriding `appConfig` the way the Kafka namespace is
-overridden; `test/forwarded-for.e2e-spec.ts`; ten validation cases in `env.validation.spec.ts`; in
-`compose.yaml` a fixed subnet `172.30.10.0/24`, Nginx at `172.30.10.10` and `TRUST_PROXY` on `api`
-only; and the variable documented in `.env.example`.
+# Editor and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+```
 
-How `req.ip` is decided once `trust proxy` is set: Express (through `proxy-addr`, upgraded in
-slice 1) starts at the socket address and walks `X-Forwarded-For` from right to left, stopping at
-the first address it does not trust; that address is the client. With only Nginx trusted, a request
-through Nginx yields the client, a request from anything else straight to the API yields its own
-socket address, and a client-written leftmost entry never wins. Nginx overwriting the header is the
-second layer.
+## 8. `.env.example`
 
-Decided while building:
-- **`TRUST_PROXY` accepts addresses, subnets and the `loopback`, `linklocal`, `uniquelocal` presets,
-  and nothing else.** Express also takes `true` and hop counts, the settings that let a client
-  spoof; the pattern refuses them at boot. An impossible address such as `999.1.1.1` passes the
-  pattern and is refused by `proxy-addr` at start, so the app still fails fast. An empty value is
-  refused, since `IsOptional` skips only a missing variable.
-- **Applied in `configureApp`**, shared by `main.ts`, `api.ts` and the e2e suite, so the tests
-  exercise the code that runs.
-- **The tests are deterministic by bucket choice.** The limiter's Lua script starts a bucket's
-  window at its first hit (`PEXPIRE` only when `hits == 1`), and the throttler's key includes the
-  route handler. The no-proxy case uses `GET /events/:id`, which the rate-limit suite never calls;
-  the trusted cases use TEST-NET addresses. Each case's two requests therefore share one window.
+```ini
+# Copy to .env and adjust. .env is gitignored and must never be committed.
+# This single file is the source of truth for both Docker Compose and the
+# backend, so the database credentials cannot drift between them.
 
-Verified:
-- Typecheck and lint; 112 unit tests, the ten new validation cases included; the e2e suite, 28
-  files and 376 of 376 in 446 s.
-- Seen failing first: with `app.set` removed, `gives each forwarded client a bucket of its own`
-  failed (`expected 118 to be 119`); with trust set to `true`, `never keys on an address the client
-  wrote itself` failed (`expected 119 to be 118`). Each test guards one property: that the setting
-  is applied, and that nobody else is believed.
-- The network came back as `172.30.10.0/24` after one `docker compose down`; Nginx at
-  `172.30.10.10`; `TRUST_PROXY=172.30.10.10` on `api` only.
-- From the host through Nginx, `X-RateLimit-Remaining` went 119, 118, 117 with no header, then
-  `X-Forwarded-For: 1.2.3.4`, then `5.6.7.8`: one bucket, Docker's gateway.
-- From a throwaway container on the network (`172.30.10.8`): 119 through Nginx, a bucket of its
-  own; then 118 and 117 straight to `api:3000` with `X-Forwarded-For` set to `9.9.9.9` and
-  `8.8.8.8`, the same bucket, because the API believes the header from Nginx only.
+# Postgres. POSTGRES_HOST is used by the backend only; Compose ignores it.
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+POSTGRES_USER=ticketing
+POSTGRES_PASSWORD=change_me_locally
+POSTGRES_DB=ticketing
 
-Findings:
-- **The plan expected removing `app.set` to fail both trusted cases;** only the separate-bucket
-  case fails. Without any trust, both requests of the spoof case fall in the socket bucket, so it
-  passes. The spoof case guards against trusting too much, not too little.
-- **Docker Desktop had stopped** (the machine had restarted) and Testcontainers reported "Could not
-  find a working container runtime strategy" until it was started.
+# Backend
+NODE_ENV=development
+PORT=3000
+DB_POOL_MAX=10
+DB_LOGGING=false
+# Who may set X-Forwarded-For: the reverse proxy's address, subnet, or loopback/linklocal/uniquelocal.
+# Leave unset when nothing sits in front of the API (development); compose.yaml sets it for the edge.
+# TRUST_PROXY=
 
-### Slice 4: HTTPS and security headers. Done (2026-11-23).
+# Credits granted to every new account at registration. Validated at boot.
+STARTING_CREDITS=100
 
-Built: `frontend/nginx/generate-dev-cert.sh`, `frontend/nginx/security-headers.conf`, and a
-`default.conf` with two servers: 8080 only redirects, 8443 holds TLS and everything slice 2 served.
-The `web` stage copies the snippet; `frontend/.dockerignore` keeps `nginx/certs` out of the image;
-the root `.gitignore` keeps it out of git; `compose.yaml` publishes `127.0.0.1:8443`, mounts the
-certificate read-only and points `FRONTEND_URL` at `https://localhost:8443`.
+# How long a PENDING reservation holds inventory before Phase 6 expires it.
+RESERVATION_TTL_MINUTES=15
 
-Decided while building:
-- **The CSP is tighter than the plan's.** The built `index.html` has no inline `<script>` or
-  `<style>`, the bundle has no `eval` or `new Function`, and neither CSS nor JS holds a `data:` URI,
-  so `img-src 'self' data:` was dropped and `default-src 'self'` covers images. `base-uri`,
-  `form-action` and `frame-ancestors` are explicit because they do not fall back to `default-src`.
-- **The redirect target is fixed** (`https://localhost:8443$request_uri`), not `$host`, so a forged
-  `Host` header cannot steer it. Phase 12 changes it to the real domain on 443.
-- **The headers live in one snippet included in every `location`**, because a `location` with its
-  own `add_header` (here, `Cache-Control`) drops the server's. `always` puts them on error
-  responses too.
-- **The certificate is mounted, never baked:** the key exists only in the gitignored folder on this
-  machine. `subjectAltName` lists `localhost` and `127.0.0.1`, since browsers ignore the CN.
+# Redis. Cache and job queue share one instance; see PHASE_5.md section 10.
+REDIS_HOST=localhost
+REDIS_PORT=6379
 
-Verified:
-- Before writing any file: the `openssl` command in Git Bash (P-256, one year, both SAN entries),
-  and `nginx -t` on the full TLS configuration with the snippet in the real image, read-only, with
-  the certificate mounted from a Windows folder.
-- `git check-ignore` matches the key through `.gitignore`; the built image has the snippet and no
-  `/etc/nginx/certs`; `nginx -t` passes in it with the certificate mounted.
-- `http://localhost:8081/events/x?a=1` answers 301 to `https://localhost:8443/events/x?a=1`.
-- `openssl s_client`: TLS 1.3 (`TLS_AES_256_GCM_SHA384`) and TLS 1.2
-  (`ECDHE-ECDSA-AES256-GCM-SHA384`) connect; TLS 1.1, forced on the client, is refused by the server
-  with `alert protocol version` (70). Offered `h2`, Nginx selects it.
-- All six headers on `/`, a hashed asset, `GET /api/v1/events` and an API 404, each with its own
-  `Cache-Control` intact; no `Strict-Transport-Security`; `Server: nginx` without a version.
-- Over HTTPS: register 201, login sets the refresh cookie `HttpOnly; Secure; SameSite=Strict`,
-  refresh by cookie 200, and the reset link starts with `https://localhost:8443/reset-password`.
-- Headless Chromium, accepting the self-signed certificate: the home page, a deep-linked event with
-  its tiers and the login form render; `window.isSecureContext` is true; no CSP violation, whether
-  as a `securitypolicyviolation` event or a "Refused to" console message, so React's `style={...}`
-  props are not blocked. The only console error is the anonymous silent refresh's 401.
-- No backend code changed, so the e2e suite was not re-run.
+# Kafka. KAFKA_PORT is used by Compose only; the backend reads KAFKA_BROKERS.
+KAFKA_PORT=9092
+KAFKA_BROKERS=127.0.0.1:9092
 
-Findings:
-- **Git's `curl` on Windows has no HTTP/2 support** and always negotiated HTTP/1.1; `openssl
-  s_client` with ALPN showed Nginx speaks `h2`.
+# Mail. Mailpit catches every email in development: http://localhost:8025.
+# MAILPIT_UI_PORT is used by Compose only.
+SMTP_HOST=127.0.0.1
+SMTP_PORT=1025
+MAILPIT_UI_PORT=8025
+MAIL_FROM=no-reply@event-ticketing.local
 
-### Slice 5: two API replicas. Done (2026-11-23).
+# Where links in emails point. Never derived from a request's Host header.
+FRONTEND_URL=http://localhost:5173
 
-Built: `deploy.replicas: 2` on `api` in `compose.yaml`; in `default.conf` a `log_format upstream`
-written by the HTTPS server's `access_log`, and `proxy_next_upstream error timeout http_502
-http_503` with `proxy_next_upstream_tries 2` on `/api/`.
+# How long a password reset link works.
+PASSWORD_RESET_TTL_MINUTES=30
 
-Why the replicas could be added without code: the API holds no state of its own. JWTs are
-stateless, refresh tokens live in Postgres, cache and rate-limit counters in Redis, and since
-Phase 10 the replicas run no consumers or schedules. The upstream already used `zone` and `resolve`
-(slice 2), so Nginx finds both containers through Docker's DNS, and `api` never had a fixed
-`container_name` or host port (Phase 10, slice 2).
+# Cache. Short on purpose: the detail page carries live inventory.
+CACHE_TTL_SECONDS=30
+CACHE_DETAIL_TTL_SECONDS=10
+CACHE_MISSING_TTL_SECONDS=10
 
-Decided while building:
-- **Postgres connections are told apart by `client_addr`, not `application_name`.** Every process
-  still names its pool `event-ticketing-api`, worker included; renaming them per process is left as
-  an optional fix, since the addresses already separate the three pools.
+# Rate limiting.
+RATE_LIMIT_WINDOW_SECONDS=60
+RATE_LIMIT_MAX=120
+RATE_LIMIT_AUTH_MAX=10
 
-Verified:
-- `nginx -t` with the new log format; Compose starts `api-1` (`172.30.10.6`) and `api-2`
-  (`172.30.10.8`), both healthy, beside the worker (`.7`).
-- **Round robin:** ten `GET /api/v1/events` alternated strictly, five to each replica, as the
-  access log's `upstream=` shows.
-- **One rate limit across both:** twelve bad logins from the host went `remaining-auth` 9 down to 0
-  while alternating replicas, then 429 twice, once from each. The counter is in Redis.
-- **A session survives the hop:** from a container on the network, register on `.8`, login on
-  `.6`, refresh on `.8` (rotated), the second refresh on `.6`, all 2xx.
-- **A replica stopped:** with `api-2` stopped for 15 s, the first run answered 35 of 36 requests
-  with 200 and one with 504; the second answered 32 of 32, one of them after 2.0 s because Nginx
-  retried it on `.6` (`upstream=172.30.10.8:3000, 172.30.10.6:3000`). After `docker start` the
-  replica was healthy in about 4 s, kept its address, and was back in the rotation within the 10 s
-  re-resolve window.
-- **The connection budget:** `pg_stat_activity` shows three client addresses, one per process,
-  each holding one connection at rest; each pool may grow to `DB_POOL_MAX` (10), so 30 of
-  Postgres's 100.
-- No backend code changed, so the e2e suite was not re-run.
+# Auth
+# Generate with:
+#   node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"
+JWT_SECRET=replace_me_with_a_generated_value_at_least_32_chars
+JWT_ACCESS_TTL_SECONDS=900
+REFRESH_TOKEN_TTL_DAYS=7
 
-Findings:
-- **A stopped container's address does not refuse connections; it goes silent.** After
-  `docker stop` the address leaves the network, so a connection attempt waits out
-  `proxy_connect_timeout` (2 s) before Nginx gives up on that replica. That 2 s is the stall a
-  request pays when it lands on a replica that has just died.
-- **One request in the first outage got a 504 instead of a retry.** Its error line has no
-  "upstream server temporarily disabled", which the retried request in the second outage does have.
-  The likely cause, inferred and not proven, is a race with re-resolution: Docker's DNS drops the
-  stopped container at once, Nginx rebuilds the upstream's peer list, and the request in flight is
-  left with no other peer to retry on. A shorter connect timeout inside the Docker network, or
-  removing a replica from the upstream before stopping it, are the levers; both belong with
-  Phase 12's deploy procedure.
-- **`application_name` is `event-ticketing-api` for the worker too.**
+# Seed script only (npm run seed:admin). NOT read by the API, and
+# deliberately not validated at boot: the app must not refuse to start
+# without credentials it never uses.
+ADMIN_EMAIL=admin@example.com
+ADMIN_PASSWORD=replace_me_at_least_12_chars
+```
 
-### Close
+## 9. `frontend/package.json`, the devDependencies (`vite` 8.2.2 to 8.2.4)
 
-`CLAUDE.md` (environment rules, phase status), `README.md` (the edge URL, the certificate script,
-Vite no longer targeting the API container), `PROJECT_SPEC.md`, and this doc trimmed to code only.
+```json
+  "devDependencies": {
+    "@playwright/test": "^1.64.0",
+    "@types/node": "^24.13.3",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.4",
+    "@vitejs/plugin-react": "^6.1.0",
+    "oxlint": "^1.79.0",
+    "typescript": "~6.0.2",
+    "vite": "^8.2.4"
+  }
+```
 
-## 5. Risks
+## 10. `backend/src/config/env.validation.ts`
 
-- A fixed subnet needs one `docker compose down` to recreate the network, and `172.30.10.0/24`
-  could collide with another project's network; `docker network inspect` first.
-- Locally every browser on the host arrives from Docker's gateway and shares one bucket; per-client
-  keying is shown from a container on the network. On a Linux VPS (Phase 12), Docker's userland
-  proxy can hide client addresses the same way; check it there.
-- The browser warns about the self-signed certificate once; after accepting it the origin is
-  secure and `Secure` cookies work.
-- The CSP may block something in the UI; the headless-browser check in slice 4 exists for it.
-- A POST in flight on a replica that dies fails once. That is correct: retrying it could create a
-  second reservation.
-- `API_TARGET=http://localhost:3001` no longer works once the API has no host port; development on
-  the host and the browser tests are unaffected.
+```ts
+import { plainToInstance, Transform, Type } from 'class-transformer';
+import {
+  IsBoolean,
+  IsEmail,
+  IsEnum,
+  IsInt,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  IsUrl,
+  Matches,
+  Max,
+  Min,
+  MinLength,
+  validateSync,
+} from 'class-validator';
+
+const TRUST_PROXY_ENTRY = String.raw`(loopback|linklocal|uniquelocal|\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?)`;
+export const TRUST_PROXY_PATTERN = new RegExp(
+  `^${TRUST_PROXY_ENTRY}(\\s*,\\s*${TRUST_PROXY_ENTRY})*$`,
+);
+
+export enum NodeEnv {
+  Development = 'development',
+  Test = 'test',
+  Production = 'production',
+}
+
+/**
+ * The shape of every environment variable this application requires.
+ *
+ * Conversion is explicit on purpose. Environment values are always strings, and
+ * class-transformer's implicit conversion is surprising: `Boolean('false')` is
+ * `true`, which would silently invert every boolean flag. Numbers use
+ * `@Type(() => Number)`, booleans use an explicit `@Transform`.
+ */
+export class EnvironmentVariables {
+  @IsEnum(NodeEnv)
+  NODE_ENV: NodeEnv;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  PORT: number;
+
+  @IsString()
+  @IsNotEmpty()
+  POSTGRES_HOST: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  POSTGRES_PORT: number;
+
+  @IsString()
+  @IsNotEmpty()
+  POSTGRES_USER: string;
+
+  @IsString()
+  @IsNotEmpty()
+  POSTGRES_PASSWORD: string;
+
+  @IsString()
+  @IsNotEmpty()
+  POSTGRES_DB: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  DB_POOL_MAX: number;
+
+  @Transform(({ value }) => value === 'true' || value === true)
+  @IsBoolean()
+  DB_LOGGING: boolean;
+
+  @IsString()
+  @MinLength(32)
+  JWT_SECRET: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(60)
+  @Max(3600)
+  JWT_ACCESS_TTL_SECONDS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(90)
+  REFRESH_TOKEN_TTL_DAYS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(1_000_000)
+  STARTING_CREDITS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1440)
+  RESERVATION_TTL_MINUTES: number;
+
+  @IsString()
+  @IsNotEmpty()
+  REDIS_HOST: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  REDIS_PORT: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(3600)
+  CACHE_TTL_SECONDS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(3600)
+  CACHE_DETAIL_TTL_SECONDS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(3600)
+  CACHE_MISSING_TTL_SECONDS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(3600)
+  RATE_LIMIT_WINDOW_SECONDS: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  RATE_LIMIT_MAX: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  RATE_LIMIT_AUTH_MAX: number;
+
+  // Comma-separated host:port list.
+  @IsString()
+  @IsNotEmpty()
+  KAFKA_BROKERS: string;
+
+  @IsString()
+  @IsNotEmpty()
+  SMTP_HOST: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  SMTP_PORT: number;
+
+  @IsEmail()
+  MAIL_FROM: string;
+
+  // Links in emails are built from this, never from a request's Host header.
+  @IsUrl({
+    protocols: ['http', 'https'],
+    require_protocol: true,
+    require_tld: false,
+  })
+  FRONTEND_URL: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(5)
+  @Max(120)
+  PASSWORD_RESET_TTL_MINUTES: number;
+
+  // Optional: who may set X-Forwarded-For. An address, a subnet or a preset; never `true` or a hop count.
+  @IsOptional()
+  @Matches(TRUST_PROXY_PATTERN)
+  TRUST_PROXY?: string;
+}
+
+/**
+ * Runs at boot, before anything else is constructed. Failing here is the point:
+ * a missing or malformed variable should stop the process immediately, not
+ * surface later as a confusing runtime error on the first request that needs it.
+ */
+export function validateEnv(
+  raw: Record<string, unknown>,
+): EnvironmentVariables {
+  const parsed = plainToInstance(EnvironmentVariables, raw);
+  const errors = validateSync(parsed, { skipMissingProperties: false });
+
+  if (errors.length > 0) {
+    const report = errors
+      .map((error) => {
+        const constraints = Object.values(error.constraints ?? {}).join('; ');
+        return `  ${error.property}: ${constraints}`;
+      })
+      .join('\n');
+
+    throw new Error(`Invalid environment configuration:\n${report}`);
+  }
+
+  return parsed;
+}
+```
+
+## 11. `backend/src/config/app.config.ts`
+
+```ts
+import { registerAs } from '@nestjs/config';
+import { NodeEnv } from './env.validation.js';
+import { requiredEnv } from './required-env.js';
+
+/**
+ * Application-level settings, namespaced so feature modules inject a typed
+ * slice (`ConfigType<typeof appConfig>`) instead of reaching for raw variable
+ * names. Renaming an environment variable then touches one file.
+ */
+export const appConfig = registerAs('app', () => ({
+  nodeEnv: requiredEnv('NODE_ENV') as NodeEnv,
+  port: Number(requiredEnv('PORT')),
+  isProduction: requiredEnv('NODE_ENV') === NodeEnv.Production,
+  startingCredits: Number(requiredEnv('STARTING_CREDITS')),
+  reservationTtlMinutes: Number(requiredEnv('RESERVATION_TTL_MINUTES')),
+  // Unset: X-Forwarded-For is ignored and req.ip is the socket address, as in development.
+  trustProxy: process.env.TRUST_PROXY ?? '',
+}));
+```
+
+## 12. `backend/src/app.setup.ts`
+
+```ts
+import cookieParser from 'cookie-parser';
+import type { ConfigType } from '@nestjs/config';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { appConfig } from './config/app.config.js';
+
+// Leading slash required: Nest passes this straight to Express's use() when it
+// mounts the not-found router, and Express 5 will not match a mount path
+// without one.
+export const API_PREFIX = '/api/v1';
+export const MAX_BODY_SIZE = '100kb';
+
+// Shared by main.ts and the e2e tests, so tests exercise the real config.
+// The global pipe and filter are not here: they are DI providers in AppModule.
+export function configureApp(app: NestExpressApplication): void {
+  const { trustProxy } = app.get<ConfigType<typeof appConfig>>(appConfig.KEY);
+  // Only the proxy we run may set X-Forwarded-For; req.ip, and so the rate limiter, follow it.
+  if (trustProxy !== '') {
+    app.set('trust proxy', trustProxy);
+  }
+
+  app.setGlobalPrefix(API_PREFIX);
+
+  // Same as the Express default, stated so the limit is visible and tunable.
+  app.useBodyParser('json', { limit: MAX_BODY_SIZE });
+  app.useBodyParser('urlencoded', { limit: MAX_BODY_SIZE, extended: true });
+
+  // Populates request.cookies, which the refresh token is read from.
+  app.use(cookieParser());
+
+  app.enableShutdownHooks();
+
+  // No CORS: the Vite proxy and later Nginx keep the API same-origin, and CORS
+  // only ever relaxes the same-origin policy.
+}
+```
+
+## 13. `backend/src/config/kafka.config.ts`
+
+```ts
+import { registerAs } from '@nestjs/config';
+import { requiredEnv } from './required-env.js';
+
+export const kafkaConfig = registerAs('kafka', () => ({
+  brokers: requiredEnv('KAFKA_BROKERS')
+    .split(',')
+    .map((broker) => broker.trim()),
+  // Only the worker's modules use Kafka since Phase 10.
+  clientId: 'event-ticketing-worker',
+  // Prefixes every topic and group. Empty in the app; each e2e test app gets its own.
+  namespace: '',
+}));
+```
+
+## 14. `backend/src/config/env.validation.spec.ts`
+
+```ts
+import 'reflect-metadata';
+import { validateEnv } from './env.validation.js';
+
+// The values of .env.example, as strings, the way process.env holds them.
+const VALID: Record<string, string> = {
+  NODE_ENV: 'development',
+  PORT: '3000',
+  POSTGRES_HOST: 'localhost',
+  POSTGRES_PORT: '5432',
+  POSTGRES_USER: 'ticketing',
+  POSTGRES_PASSWORD: 'change_me_locally',
+  POSTGRES_DB: 'ticketing',
+  DB_POOL_MAX: '10',
+  DB_LOGGING: 'false',
+  JWT_SECRET: 'a-generated-value-that-is-at-least-32-chars',
+  JWT_ACCESS_TTL_SECONDS: '900',
+  REFRESH_TOKEN_TTL_DAYS: '7',
+  STARTING_CREDITS: '100',
+  RESERVATION_TTL_MINUTES: '15',
+  REDIS_HOST: 'localhost',
+  REDIS_PORT: '6379',
+  CACHE_TTL_SECONDS: '30',
+  CACHE_DETAIL_TTL_SECONDS: '10',
+  CACHE_MISSING_TTL_SECONDS: '10',
+  RATE_LIMIT_WINDOW_SECONDS: '60',
+  RATE_LIMIT_MAX: '120',
+  RATE_LIMIT_AUTH_MAX: '10',
+  KAFKA_BROKERS: '127.0.0.1:9092',
+  SMTP_HOST: '127.0.0.1',
+  SMTP_PORT: '1025',
+  MAIL_FROM: 'no-reply@event-ticketing.local',
+  FRONTEND_URL: 'http://localhost:5173',
+  PASSWORD_RESET_TTL_MINUTES: '30',
+};
+
+function without(name: string): Record<string, string> {
+  const copy = { ...VALID };
+  delete copy[name];
+  return copy;
+}
+
+describe('validateEnv', () => {
+  it('accepts .env.example and converts the strings it needs as numbers', () => {
+    const env = validateEnv(VALID);
+
+    expect(env.DB_POOL_MAX).toBe(10);
+    expect(env.DB_LOGGING).toBe(false);
+  });
+
+  it('reports every broken variable at once, by name', () => {
+    expect(() =>
+      validateEnv({ ...without('JWT_SECRET'), DB_POOL_MAX: 'ten' }),
+    ).toThrow(/Invalid environment configuration:[\s\S]*DB_POOL_MAX[\s\S]*JWT_SECRET/);
+  });
+
+  it.each([
+    ['a JWT secret short enough to brute-force', { JWT_SECRET: 'short-secret' }],
+    ['an access token that lives a day', { JWT_ACCESS_TTL_SECONDS: '86400' }],
+    ['an environment name nobody handles', { NODE_ENV: 'staging' }],
+  ])('refuses %s', (_label, override) => {
+    expect(() => validateEnv({ ...VALID, ...override })).toThrow(
+      new RegExp(Object.keys(override)[0] ?? ''),
+    );
+  });
+
+  it.each(['172.30.10.10', '172.30.10.0/24', 'loopback', 'loopback, 172.30.10.10'])(
+    'accepts TRUST_PROXY %j',
+    (value) => {
+      expect(validateEnv({ ...VALID, TRUST_PROXY: value }).TRUST_PROXY).toBe(value);
+    },
+  );
+
+  it('needs no TRUST_PROXY at all, the development default', () => {
+    expect(validateEnv(VALID).TRUST_PROXY).toBeUndefined();
+  });
+
+  it.each(['true', '1', '*', '', '172.30.10.10/'])('refuses TRUST_PROXY %j', (value) => {
+    expect(() => validateEnv({ ...VALID, TRUST_PROXY: value })).toThrow(/TRUST_PROXY/);
+  });
+});
+```
+
+## 15. `backend/test/create-test-app.ts`
+
+```ts
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { Test } from '@nestjs/testing';
+import { ThrottlerStorage } from '@nestjs/throttler';
+import { randomUUID } from 'node:crypto';
+import { AppModule } from '../src/app.module.js';
+import { configureApp } from '../src/app.setup.js';
+import { appConfig } from '../src/config/app.config.js';
+import { kafkaConfig } from '../src/config/kafka.config.js';
+import { OutboxScheduler } from '../src/outbox/outbox.scheduler.js';
+import { ReservationExpiryScheduler } from '../src/reservation/reservation-expiry.scheduler.js';
+import { TEST_NAMESPACE_PREFIX } from './support/kafka.js';
+
+export interface TestAppOptions {
+  // Keep the real Redis-backed limiter. Only the rate-limit suite wants it.
+  rateLimit?: boolean;
+  sweep?: boolean;
+  // Off by default: suites call OutboxRelay.publishBatch() themselves.
+  relay?: boolean;
+  // What TRUST_PROXY would be; unset means X-Forwarded-For is ignored, as in development.
+  trustProxy?: string;
+}
+
+// Never blocks, so a suite's own traffic cannot trip the limiter.
+const unlimitedStorage: ThrottlerStorage = {
+  increment: () =>
+    Promise.resolve({
+      totalHits: 1,
+      timeToExpire: 60,
+      isBlocked: false,
+      timeToBlockExpire: 0,
+    }),
+};
+
+/**
+ * Boots the real application the way `main.ts` does, so end-to-end tests
+ * exercise the actual global prefix, body limits, pipe and filter rather than a
+ * differently-configured stand-in.
+ *
+ * Its infrastructure is the throwaway set started by `test/global-setup.ts`.
+ */
+export async function createTestApp(
+  options: TestAppOptions = {},
+): Promise<NestExpressApplication> {
+  const builder = Test.createTestingModule({ imports: [AppModule] });
+
+  // Its own topics and groups: no message from another suite, the dev server or an earlier run.
+  builder.overrideProvider(kafkaConfig.KEY).useFactory({
+    factory: () => ({
+      ...kafkaConfig(),
+      namespace: `${TEST_NAMESPACE_PREFIX}${randomUUID()}.`,
+    }),
+  });
+
+  if (options.sweep !== true) {
+    builder.overrideProvider(ReservationExpiryScheduler).useValue({});
+  }
+
+  if (options.relay !== true) {
+    builder.overrideProvider(OutboxScheduler).useValue({});
+  }
+
+  if (options.rateLimit !== true) {
+    builder.overrideProvider(ThrottlerStorage).useValue(unlimitedStorage);
+  }
+
+  if (options.trustProxy !== undefined) {
+    const trustProxy = options.trustProxy;
+    builder.overrideProvider(appConfig.KEY).useFactory({
+      factory: () => ({ ...appConfig(), trustProxy }),
+    });
+  }
+
+  const moduleFixture = await builder.compile();
+
+  const app = moduleFixture.createNestApplication<NestExpressApplication>();
+  configureApp(app);
+  await app.init();
+
+  return app;
+}
+```
+
+## 16. `backend/test/forwarded-for.e2e-spec.ts`
+
+```ts
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { randomUUID } from 'node:crypto';
+import request from 'supertest';
+import { createTestApp } from './create-test-app.js';
+
+// The throttler's own count of what is left in the caller's bucket for this route.
+async function remaining(
+  app: NestExpressApplication,
+  path: string,
+  forwardedFor: string,
+): Promise<number> {
+  const response = await request(app.getHttpServer()).get(path).set('X-Forwarded-For', forwardedFor);
+  return Number(response.headers['x-ratelimit-remaining']);
+}
+
+// A bucket's window starts at its first hit, so each case uses a bucket nothing else touches.
+describe('X-Forwarded-For and the rate limiter (e2e)', () => {
+  describe('with no trusted proxy, as in development', () => {
+    let app: NestExpressApplication;
+
+    beforeAll(async () => {
+      app = await createTestApp({ rateLimit: true });
+    });
+
+    afterAll(async () => {
+      await app.close();
+    });
+
+    it('ignores the header: two forwarded addresses share the socket bucket', async () => {
+      const path = `/api/v1/events/${randomUUID()}`;
+      const first = await remaining(app, path, '203.0.113.1');
+
+      expect(await remaining(app, path, '203.0.113.2')).toBe(first - 1);
+    });
+  });
+
+  describe('behind a trusted proxy', () => {
+    let app: NestExpressApplication;
+
+    beforeAll(async () => {
+      app = await createTestApp({ rateLimit: true, trustProxy: 'loopback' });
+    });
+
+    afterAll(async () => {
+      await app.close();
+    });
+
+    it('gives each forwarded client a bucket of its own', async () => {
+      const a = await remaining(app, '/api/v1/events', '203.0.113.11');
+
+      expect(await remaining(app, '/api/v1/events', '203.0.113.12')).toBe(a);
+    });
+
+    it('never keys on an address the client wrote itself', async () => {
+      const real = await remaining(app, '/api/v1/events', '203.0.113.21');
+
+      expect(await remaining(app, '/api/v1/events', '198.51.100.7, 203.0.113.21')).toBe(real - 1);
+    });
+  });
+});
+```
+
+## Notes for later
+
+- `multer` 2.2.0 stays: `@nestjs/platform-express` 12.0.1 pins it, and no route accepts uploads,
+  so its advisories cannot be reached. Clearing it means upgrading the Nest packages.
+- `npm audit fix` crashed inside npm (`reading 'edgesOut'`). Targeted `npm update` and npm's
+  `before` option kept every upgrade at least two weeks old.
+- Host port 8080 belongs to an Apache on this machine, so the edge publishes 8081 (which only
+  redirects) and 8443. Phase 12 moves to 80 and 443 with a real domain, Let's Encrypt replacing the
+  self-signed certificate, and HSTS, which must never be sent on localhost.
+- The development certificate expires a year after it is made; re-run
+  `frontend/nginx/generate-dev-cert.sh`.
+- On Docker Desktop every host client arrives from the gateway and shares one rate-limit bucket. On
+  a Linux VPS, check that Docker's userland proxy does not hide client addresses the same way.
+- `TRUST_PROXY` must name only the edge (`172.30.10.10`), and the fixed subnet `172.30.10.0/24`
+  must stay free of other Docker networks.
+- A request that lands on a replica that has just stopped waits out the 2 s connect timeout; one
+  such request got a 504 instead of a retry. A shorter connect timeout or draining a replica before
+  stopping it belongs with Phase 12's deploy procedure.
+- `application_name` is `event-ticketing-api` for the worker too; `client_addr` separates the
+  pools in `pg_stat_activity`.
+- Remove the profiled containers with `docker compose down web api worker migrate seed-admin`
+  before a plain `docker compose down`.
+- `API_TARGET=http://localhost:3001` no longer works: the API has no host port.
+- Git's `curl` on Windows has no HTTP/2 support; `openssl s_client -alpn h2` shows Nginx speaks it.
