@@ -1,7 +1,7 @@
 # Phase 11: Nginx, reverse proxy and HTTPS
 
-Status: **plan approved 2026-11-22; slices 1 to 4 done (2026-11-22, 2026-11-23).** Slice 5 is still
-the plan.
+Status: **plan approved 2026-11-22; all five slices done (2026-11-22, 2026-11-23).** The phase close
+remains.
 
 Goal: one public entry point. Nginx serves the frontend's `dist`, proxies `/api` to two API
 replicas, ends TLS, sets the security headers, and hands the API a client address it can trust,
@@ -271,35 +271,55 @@ Findings:
 - **Git's `curl` on Windows has no HTTP/2 support** and always negotiated HTTP/1.1; `openssl
   s_client` with ALPN showed Nginx speaks `h2`.
 
-### Slice 5: two API replicas
+### Slice 5: two API replicas. Done (2026-11-23).
 
-`compose.yaml`, in `api`:
+Built: `deploy.replicas: 2` on `api` in `compose.yaml`; in `default.conf` a `log_format upstream`
+written by the HTTPS server's `access_log`, and `proxy_next_upstream error timeout http_502
+http_503` with `proxy_next_upstream_tries 2` on `/api/`.
 
-```yaml
-    # Two replicas show load balancing; on one VM they add no availability.
-    deploy:
-      replicas: 2
-```
+Why the replicas could be added without code: the API holds no state of its own. JWTs are
+stateless, refresh tokens live in Postgres, cache and rate-limit counters in Redis, and since
+Phase 10 the replicas run no consumers or schedules. The upstream already used `zone` and `resolve`
+(slice 2), so Nginx finds both containers through Docker's DNS, and `api` never had a fixed
+`container_name` or host port (Phase 10, slice 2).
 
-`default.conf`:
+Decided while building:
+- **Postgres connections are told apart by `client_addr`, not `application_name`.** Every process
+  still names its pool `event-ticketing-api`, worker included; renaming them per process is left as
+  an optional fix, since the addresses already separate the three pools.
 
-```nginx
-# beside the upstream:
-log_format upstream '$remote_addr "$request" $status upstream=$upstream_addr $request_time';
+Verified:
+- `nginx -t` with the new log format; Compose starts `api-1` (`172.30.10.6`) and `api-2`
+  (`172.30.10.8`), both healthy, beside the worker (`.7`).
+- **Round robin:** ten `GET /api/v1/events` alternated strictly, five to each replica, as the
+  access log's `upstream=` shows.
+- **One rate limit across both:** twelve bad logins from the host went `remaining-auth` 9 down to 0
+  while alternating replicas, then 429 twice, once from each. The counter is in Redis.
+- **A session survives the hop:** from a container on the network, register on `.8`, login on
+  `.6`, refresh on `.8` (rotated), the second refresh on `.6`, all 2xx.
+- **A replica stopped:** with `api-2` stopped for 15 s, the first run answered 35 of 36 requests
+  with 200 and one with 504; the second answered 32 of 32, one of them after 2.0 s because Nginx
+  retried it on `.6` (`upstream=172.30.10.8:3000, 172.30.10.6:3000`). After `docker start` the
+  replica was healthy in about 4 s, kept its address, and was back in the rotation within the 10 s
+  re-resolve window.
+- **The connection budget:** `pg_stat_activity` shows three client addresses, one per process,
+  each holding one connection at rest; each pool may grow to `DB_POOL_MAX` (10), so 30 of
+  Postgres's 100.
+- No backend code changed, so the e2e suite was not re-run.
 
-# in the 8443 server:
-    access_log /dev/stdout upstream;
-
-# in location /api/:
-        # Only idempotent requests move to the other replica; Nginx never resends a POST by default.
-        proxy_next_upstream error timeout http_502 http_503;
-        proxy_next_upstream_tries 2;
-```
-
-Verify: the access log alternates between two upstream addresses; with one replica stopped, GETs
-keep working and it rejoins after a restart; the `auth` limit (10 a minute) holds across both
-replicas, since the counter is in Redis; a login served by one replica refreshes on the other;
-`pg_stat_activity` shows the three pools.
+Findings:
+- **A stopped container's address does not refuse connections; it goes silent.** After
+  `docker stop` the address leaves the network, so a connection attempt waits out
+  `proxy_connect_timeout` (2 s) before Nginx gives up on that replica. That 2 s is the stall a
+  request pays when it lands on a replica that has just died.
+- **One request in the first outage got a 504 instead of a retry.** Its error line has no
+  "upstream server temporarily disabled", which the retried request in the second outage does have.
+  The likely cause, inferred and not proven, is a race with re-resolution: Docker's DNS drops the
+  stopped container at once, Nginx rebuilds the upstream's peer list, and the request in flight is
+  left with no other peer to retry on. A shorter connect timeout inside the Docker network, or
+  removing a replica from the upstream before stopping it, are the levers; both belong with
+  Phase 12's deploy procedure.
+- **`application_name` is `event-ticketing-api` for the worker too.**
 
 ### Close
 

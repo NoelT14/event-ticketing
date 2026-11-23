@@ -173,6 +173,9 @@ services:
 
   api:
     <<: *backend
+    # Two replicas show load balancing; on one VM they add no availability.
+    deploy:
+      replicas: 2
     # HTTP only: it never connects to Kafka or sends mail, so it waits for neither.
     depends_on:
       migrate:
