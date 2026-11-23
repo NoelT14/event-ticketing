@@ -1,7 +1,7 @@
 # Phase 11: Nginx, reverse proxy and HTTPS
 
-Status: **plan approved 2026-11-22; slices 1 and 2 done (2026-11-22).** Slices 3 to 5 are still the
-plan.
+Status: **plan approved 2026-11-22; slices 1 to 3 done (2026-11-22, 2026-11-23).** Slices 4 and 5
+are still the plan.
 
 Goal: one public entry point. Nginx serves the frontend's `dist`, proxies `/api` to two API
 replicas, ends TLS, sets the security headers, and hands the API a client address it can trust,
@@ -175,122 +175,56 @@ Findings:
 - **A path built in Git Bash and placed inside a Node string is not converted** (`C:\c\Users\...`);
   `cygpath -m` gives the form Node accepts.
 
-### Slice 3: trusted forwarded headers, limiter on the client address
+### Slice 3: trusted forwarded headers, limiter on the client address. Done (2026-11-23).
 
-`backend/src/config/app.config.ts`, a new field:
+Built: an optional `TRUST_PROXY`, validated in `env.validation.ts`, exposed as
+`appConfig.trustProxy` and applied by `configureApp` with `app.set('trust proxy', ...)`; a
+`trustProxy` option on `createTestApp`, overriding `appConfig` the way the Kafka namespace is
+overridden; `test/forwarded-for.e2e-spec.ts`; ten validation cases in `env.validation.spec.ts`; in
+`compose.yaml` a fixed subnet `172.30.10.0/24`, Nginx at `172.30.10.10` and `TRUST_PROXY` on `api`
+only; and the variable documented in `.env.example`.
 
-```ts
-  // Unset: X-Forwarded-For is ignored. Otherwise the proxy's address, subnet or Express preset.
-  trustProxy: process.env.TRUST_PROXY?.trim() ?? '',
-```
+How `req.ip` is decided once `trust proxy` is set: Express (through `proxy-addr`, upgraded in
+slice 1) starts at the socket address and walks `X-Forwarded-For` from right to left, stopping at
+the first address it does not trust; that address is the client. With only Nginx trusted, a request
+through Nginx yields the client, a request from anything else straight to the API yields its own
+socket address, and a client-written leftmost entry never wins. Nginx overwriting the header is the
+second layer.
 
-`backend/src/config/env.validation.ts` (imports `IsOptional`, `Matches`):
+Decided while building:
+- **`TRUST_PROXY` accepts addresses, subnets and the `loopback`, `linklocal`, `uniquelocal` presets,
+  and nothing else.** Express also takes `true` and hop counts, the settings that let a client
+  spoof; the pattern refuses them at boot. An impossible address such as `999.1.1.1` passes the
+  pattern and is refused by `proxy-addr` at start, so the app still fails fast. An empty value is
+  refused, since `IsOptional` skips only a missing variable.
+- **Applied in `configureApp`**, shared by `main.ts`, `api.ts` and the e2e suite, so the tests
+  exercise the code that runs.
+- **The tests are deterministic by bucket choice.** The limiter's Lua script starts a bucket's
+  window at its first hit (`PEXPIRE` only when `hits == 1`), and the throttler's key includes the
+  route handler. The no-proxy case uses `GET /events/:id`, which the rate-limit suite never calls;
+  the trusted cases use TEST-NET addresses. Each case's two requests therefore share one window.
 
-```ts
-const TRUST_PROXY_ENTRY = String.raw`(loopback|linklocal|uniquelocal|\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?)`;
-export const TRUST_PROXY_PATTERN = new RegExp(`^${TRUST_PROXY_ENTRY}(\\s*,\\s*${TRUST_PROXY_ENTRY})*$`);
+Verified:
+- Typecheck and lint; 112 unit tests, the ten new validation cases included; the e2e suite, 28
+  files and 376 of 376 in 446 s.
+- Seen failing first: with `app.set` removed, `gives each forwarded client a bucket of its own`
+  failed (`expected 118 to be 119`); with trust set to `true`, `never keys on an address the client
+  wrote itself` failed (`expected 119 to be 118`). Each test guards one property: that the setting
+  is applied, and that nobody else is believed.
+- The network came back as `172.30.10.0/24` after one `docker compose down`; Nginx at
+  `172.30.10.10`; `TRUST_PROXY=172.30.10.10` on `api` only.
+- From the host through Nginx, `X-RateLimit-Remaining` went 119, 118, 117 with no header, then
+  `X-Forwarded-For: 1.2.3.4`, then `5.6.7.8`: one bucket, Docker's gateway.
+- From a throwaway container on the network (`172.30.10.8`): 119 through Nginx, a bucket of its
+  own; then 118 and 117 straight to `api:3000` with `X-Forwarded-For` set to `9.9.9.9` and
+  `8.8.8.8`, the same bucket, because the API believes the header from Nginx only.
 
-  // Optional: who may set X-Forwarded-For. Never `true` or a hop count.
-  @IsOptional()
-  @Matches(TRUST_PROXY_PATTERN)
-  TRUST_PROXY?: string;
-```
-
-`backend/src/app.setup.ts`, at the top of `configureApp` (imports `ConfigType`, `appConfig`):
-
-```ts
-  const { trustProxy } = app.get<ConfigType<typeof appConfig>>(appConfig.KEY);
-  // Only the proxy we run may set X-Forwarded-For; req.ip, and so the rate limiter, follow it.
-  if (trustProxy !== '') {
-    app.set('trust proxy', trustProxy);
-  }
-```
-
-`backend/test/create-test-app.ts`: an option `trustProxy?: string`, overridden like the Kafka
-namespace:
-
-```ts
-  builder.overrideProvider(appConfig.KEY).useFactory({
-    factory: () => ({ ...appConfig(), trustProxy: options.trustProxy ?? '' }),
-  });
-```
-
-`backend/test/forwarded-for.e2e-spec.ts` (new). It reads the throttler's `X-RateLimit-Remaining`
-header; TEST-NET addresses keep the cases out of each other's buckets:
-
-```ts
-import type { NestExpressApplication } from '@nestjs/platform-express';
-import request from 'supertest';
-import { createTestApp } from './create-test-app.js';
-
-async function remaining(app: NestExpressApplication, forwardedFor: string): Promise<number> {
-  const response = await request(app.getHttpServer())
-    .get('/api/v1/events')
-    .set('X-Forwarded-For', forwardedFor)
-    .expect(200);
-  return Number(response.headers['x-ratelimit-remaining']);
-}
-
-describe('X-Forwarded-For and the rate limiter (e2e)', () => {
-  describe('with no trusted proxy, as in development', () => {
-    let app: NestExpressApplication;
-    beforeAll(async () => { app = await createTestApp({ rateLimit: true }); });
-    afterAll(async () => { await app.close(); });
-
-    it('ignores the header: two forwarded addresses share the socket bucket', async () => {
-      const first = await remaining(app, '203.0.113.1');
-      expect(await remaining(app, '203.0.113.2')).toBe(first - 1);
-    });
-  });
-
-  describe('behind a trusted proxy', () => {
-    let app: NestExpressApplication;
-    beforeAll(async () => { app = await createTestApp({ rateLimit: true, trustProxy: 'loopback' }); });
-    afterAll(async () => { await app.close(); });
-
-    it('gives each forwarded client its own bucket', async () => {
-      const a = await remaining(app, '203.0.113.11');
-      expect(await remaining(app, '203.0.113.12')).toBe(a);
-    });
-
-    it('never keys on an address the client wrote itself', async () => {
-      const real = await remaining(app, '203.0.113.21');
-      expect(await remaining(app, '198.51.100.7, 203.0.113.21')).toBe(real - 1);
-    });
-  });
-});
-```
-
-`env.validation.spec.ts`: accepts `172.30.10.10`, `172.30.10.0/24` and `loopback`; rejects `true`,
-`1`, `*` and an empty value.
-
-`compose.yaml`:
-
-```yaml
-# at the end, beside volumes:
-networks:
-  default:
-    ipam:
-      config:
-        - subnet: 172.30.10.0/24
-
-# in web:
-    networks:
-      default:
-        ipv4_address: 172.30.10.10
-
-# in api, replacing `environment: *backend-env`:
-    environment:
-      <<: *backend-env
-      TRUST_PROXY: 172.30.10.10
-```
-
-`.env.example`: a commented `# TRUST_PROXY=` with one line of explanation; development stays unset.
-
-Verify: the new tests seen failing first (`trust proxy` removed from `configureApp`; trust set to
-`true` for the leftmost-address case). In containers, a request from the host and one from a
-throwaway container on the Compose network land in separate buckets, and a spoofed
-`X-Forwarded-For` from the host changes nothing, because Nginx overwrote it.
+Findings:
+- **The plan expected removing `app.set` to fail both trusted cases;** only the separate-bucket
+  case fails. Without any trust, both requests of the spoof case fall in the socket bucket, so it
+  passes. The spoof case guards against trusting too much, not too little.
+- **Docker Desktop had stopped** (the machine had restarted) and Testcontainers reported "Could not
+  find a working container runtime strategy" until it was started.
 
 ### Slice 4: HTTPS and security headers
 

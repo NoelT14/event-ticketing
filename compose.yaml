@@ -181,7 +181,10 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    environment: *backend-env
+    environment:
+      <<: *backend-env
+      # Only Nginx may set X-Forwarded-For.
+      TRUST_PROXY: 172.30.10.10
 
     # Readiness: depends_on, the wait option of `up` and `docker ps` all ask "can it serve?".
     healthcheck:
@@ -235,6 +238,9 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    networks:
+      default:
+        ipv4_address: 172.30.10.10
 
   seed-admin:
     <<: *backend
@@ -253,3 +259,10 @@ volumes:
   postgres_data:
   redis_data:
   kafka_data:
+
+# A fixed subnet so the API can trust exactly one address: the edge's.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.10.0/24

@@ -4,6 +4,7 @@ import { ThrottlerStorage } from '@nestjs/throttler';
 import { randomUUID } from 'node:crypto';
 import { AppModule } from '../src/app.module.js';
 import { configureApp } from '../src/app.setup.js';
+import { appConfig } from '../src/config/app.config.js';
 import { kafkaConfig } from '../src/config/kafka.config.js';
 import { OutboxScheduler } from '../src/outbox/outbox.scheduler.js';
 import { ReservationExpiryScheduler } from '../src/reservation/reservation-expiry.scheduler.js';
@@ -15,6 +16,8 @@ export interface TestAppOptions {
   sweep?: boolean;
   // Off by default: suites call OutboxRelay.publishBatch() themselves.
   relay?: boolean;
+  // What TRUST_PROXY would be; unset means X-Forwarded-For is ignored, as in development.
+  trustProxy?: string;
 }
 
 // Never blocks, so a suite's own traffic cannot trip the limiter.
@@ -58,6 +61,13 @@ export async function createTestApp(
 
   if (options.rateLimit !== true) {
     builder.overrideProvider(ThrottlerStorage).useValue(unlimitedStorage);
+  }
+
+  if (options.trustProxy !== undefined) {
+    const trustProxy = options.trustProxy;
+    builder.overrideProvider(appConfig.KEY).useFactory({
+      factory: () => ({ ...appConfig(), trustProxy }),
+    });
   }
 
   const moduleFixture = await builder.compile();

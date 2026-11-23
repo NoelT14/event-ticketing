@@ -5,13 +5,20 @@ import {
   IsEnum,
   IsInt,
   IsNotEmpty,
+  IsOptional,
   IsString,
   IsUrl,
+  Matches,
   Max,
   Min,
   MinLength,
   validateSync,
 } from 'class-validator';
+
+const TRUST_PROXY_ENTRY = String.raw`(loopback|linklocal|uniquelocal|\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?)`;
+export const TRUST_PROXY_PATTERN = new RegExp(
+  `^${TRUST_PROXY_ENTRY}(\\s*,\\s*${TRUST_PROXY_ENTRY})*$`,
+);
 
 export enum NodeEnv {
   Development = 'development',
@@ -172,6 +179,11 @@ export class EnvironmentVariables {
   @Min(5)
   @Max(120)
   PASSWORD_RESET_TTL_MINUTES: number;
+
+  // Optional: who may set X-Forwarded-For. An address, a subnet or a preset; never `true` or a hop count.
+  @IsOptional()
+  @Matches(TRUST_PROXY_PATTERN)
+  TRUST_PROXY?: string;
 }
 
 /**

@@ -62,4 +62,19 @@ describe('validateEnv', () => {
       new RegExp(Object.keys(override)[0] ?? ''),
     );
   });
+
+  it.each(['172.30.10.10', '172.30.10.0/24', 'loopback', 'loopback, 172.30.10.10'])(
+    'accepts TRUST_PROXY %j',
+    (value) => {
+      expect(validateEnv({ ...VALID, TRUST_PROXY: value }).TRUST_PROXY).toBe(value);
+    },
+  );
+
+  it('needs no TRUST_PROXY at all, the development default', () => {
+    expect(validateEnv(VALID).TRUST_PROXY).toBeUndefined();
+  });
+
+  it.each(['true', '1', '*', '', '172.30.10.10/'])('refuses TRUST_PROXY %j', (value) => {
+    expect(() => validateEnv({ ...VALID, TRUST_PROXY: value })).toThrow(/TRUST_PROXY/);
+  });
 });
