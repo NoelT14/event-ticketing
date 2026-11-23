@@ -14,7 +14,8 @@ RUN npm run build
 FROM scratch AS dist
 COPY --from=build /app/dist /
 
-# The edge: serves dist and proxies /api. The certificate (slice 4) is mounted at runtime, never baked in.
+# The edge: serves dist and proxies /api. The certificate is mounted at runtime, never baked in.
 FROM nginxinc/nginx-unprivileged:1.30.6-alpine AS web
 COPY nginx/default.conf /etc/nginx/conf.d/default.conf
+COPY nginx/security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY --from=build /app/dist /usr/share/nginx/html

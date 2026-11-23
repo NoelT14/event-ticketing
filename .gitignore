@@ -9,6 +9,8 @@ build/
 .env
 .env.local
 .env.*.local
+# Development TLS key and certificate (frontend/nginx/generate-dev-cert.sh).
+frontend/nginx/certs/
 
 # Logs
 *.log

@@ -1,7 +1,7 @@
 # Phase 11: Nginx, reverse proxy and HTTPS
 
-Status: **plan approved 2026-11-22; slices 1 to 3 done (2026-11-22, 2026-11-23).** Slices 4 and 5
-are still the plan.
+Status: **plan approved 2026-11-22; slices 1 to 4 done (2026-11-22, 2026-11-23).** Slice 5 is still
+the plan.
 
 Goal: one public entry point. Nginx serves the frontend's `dist`, proxies `/api` to two API
 replicas, ends TLS, sets the security headers, and hands the API a client address it can trust,
@@ -226,73 +226,50 @@ Findings:
 - **Docker Desktop had stopped** (the machine had restarted) and Testcontainers reported "Could not
   find a working container runtime strategy" until it was started.
 
-### Slice 4: HTTPS and security headers
+### Slice 4: HTTPS and security headers. Done (2026-11-23).
 
-`frontend/nginx/generate-dev-cert.sh` (new; run once from Git Bash):
+Built: `frontend/nginx/generate-dev-cert.sh`, `frontend/nginx/security-headers.conf`, and a
+`default.conf` with two servers: 8080 only redirects, 8443 holds TLS and everything slice 2 served.
+The `web` stage copies the snippet; `frontend/.dockerignore` keeps `nginx/certs` out of the image;
+the root `.gitignore` keeps it out of git; `compose.yaml` publishes `127.0.0.1:8443`, mounts the
+certificate read-only and points `FRONTEND_URL` at `https://localhost:8443`.
 
-```bash
-#!/usr/bin/env bash
-# Self-signed certificate for https://localhost in development. The output is gitignored.
-set -euo pipefail
-# Git Bash would rewrite "/CN=localhost" into a Windows path.
-export MSYS_NO_PATHCONV=1
-cd "$(dirname "$0")"
-mkdir -p certs
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
-  -keyout certs/dev.key -out certs/dev.crt -subj "/CN=localhost" \
-  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
-```
+Decided while building:
+- **The CSP is tighter than the plan's.** The built `index.html` has no inline `<script>` or
+  `<style>`, the bundle has no `eval` or `new Function`, and neither CSS nor JS holds a `data:` URI,
+  so `img-src 'self' data:` was dropped and `default-src 'self'` covers images. `base-uri`,
+  `form-action` and `frame-ancestors` are explicit because they do not fall back to `default-src`.
+- **The redirect target is fixed** (`https://localhost:8443$request_uri`), not `$host`, so a forged
+  `Host` header cannot steer it. Phase 12 changes it to the real domain on 443.
+- **The headers live in one snippet included in every `location`**, because a `location` with its
+  own `add_header` (here, `Cache-Control`) drops the server's. `always` puts them on error
+  responses too.
+- **The certificate is mounted, never baked:** the key exists only in the gitignored folder on this
+  machine. `subjectAltName` lists `localhost` and `127.0.0.1`, since browsers ignore the CN.
 
-`frontend/nginx/security-headers.conf` (new):
+Verified:
+- Before writing any file: the `openssl` command in Git Bash (P-256, one year, both SAN entries),
+  and `nginx -t` on the full TLS configuration with the snippet in the real image, read-only, with
+  the certificate mounted from a Windows folder.
+- `git check-ignore` matches the key through `.gitignore`; the built image has the snippet and no
+  `/etc/nginx/certs`; `nginx -t` passes in it with the certificate mounted.
+- `http://localhost:8081/events/x?a=1` answers 301 to `https://localhost:8443/events/x?a=1`.
+- `openssl s_client`: TLS 1.3 (`TLS_AES_256_GCM_SHA384`) and TLS 1.2
+  (`ECDHE-ECDSA-AES256-GCM-SHA384`) connect; TLS 1.1, forced on the client, is refused by the server
+  with `alert protocol version` (70). Offered `h2`, Nginx selects it.
+- All six headers on `/`, a hashed asset, `GET /api/v1/events` and an API 404, each with its own
+  `Cache-Control` intact; no `Strict-Transport-Security`; `Server: nginx` without a version.
+- Over HTTPS: register 201, login sets the refresh cookie `HttpOnly; Secure; SameSite=Strict`,
+  refresh by cookie 200, and the reset link starts with `https://localhost:8443/reset-password`.
+- Headless Chromium, accepting the self-signed certificate: the home page, a deep-linked event with
+  its tiers and the login form render; `window.isSecureContext` is true; no CSP violation, whether
+  as a `securitypolicyviolation` event or a "Refused to" console message, so React's `style={...}`
+  props are not blocked. The only console error is the anonymous silent refresh's 401.
+- No backend code changed, so the e2e suite was not re-run.
 
-```nginx
-# Included in every location: a location with its own add_header drops the server's.
-add_header X-Content-Type-Options "nosniff" always;
-add_header X-Frame-Options "DENY" always;
-add_header Referrer-Policy "strict-origin-when-cross-origin" always;
-add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
-add_header Cross-Origin-Opener-Policy "same-origin" always;
-add_header Content-Security-Policy "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
-# No Strict-Transport-Security on localhost: it would force HTTPS on every localhost port (Phase 12).
-```
-
-`default.conf`: the single `server` becomes two:
-
-```nginx
-server {
-    listen 8080;
-    server_name localhost;
-    # A fixed target, not $host: the redirect never goes where a client's Host header says.
-    return 301 https://localhost:8443$request_uri;
-}
-
-server {
-    listen 8443 ssl;
-    http2 on;
-    server_name localhost;
-    root /usr/share/nginx/html;
-
-    ssl_certificate /etc/nginx/certs/dev.crt;
-    ssl_certificate_key /etc/nginx/certs/dev.key;
-    ssl_protocols TLSv1.2 TLSv1.3;
-
-    client_max_body_size 1m;
-
-    # the three locations of slice 2, each with:
-    #     include /etc/nginx/snippets/security-headers.conf;
-}
-```
-
-`frontend/Dockerfile`: `COPY nginx/security-headers.conf /etc/nginx/snippets/security-headers.conf`.
-`frontend/.dockerignore`: add `nginx/certs`. Root `.gitignore`: add `frontend/nginx/certs/`.
-`compose.yaml`: in `web`, the port `"127.0.0.1:8443:8443"` and the volume
-`./frontend/nginx/certs:/etc/nginx/certs:ro`; in `x-backend-env`,
-`FRONTEND_URL: "https://localhost:8443"`.
-
-Verify: HTTP answers 301 to HTTPS; `openssl s_client` connects with TLS 1.3 and is refused with
-TLS 1.1; the headers are present and HSTS absent; login over HTTPS sets the `Secure` cookie and
-refresh works; a headless browser (the Playwright in `frontend/`) loads the page with no CSP
-violation in the console.
+Findings:
+- **Git's `curl` on Windows has no HTTP/2 support** and always negotiated HTTP/1.1; `openssl
+  s_client` with ALPN showed Nginx speaks `h2`.
 
 ### Slice 5: two API replicas
 

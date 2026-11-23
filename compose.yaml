@@ -44,7 +44,7 @@ x-backend-env:
   RATE_LIMIT_AUTH_MAX: ${RATE_LIMIT_AUTH_MAX}
   MAIL_FROM: ${MAIL_FROM}
   # Links in emails point at the edge; the dev .env keeps the Vite address.
-  FRONTEND_URL: "http://localhost:8081"
+  FRONTEND_URL: "https://localhost:8443"
   PASSWORD_RESET_TTL_MINUTES: ${PASSWORD_RESET_TTL_MINUTES}
 
 services:
@@ -230,10 +230,14 @@ services:
     ports:
       # Host 8081: another web server on this machine holds 8080. Nginx still listens on 8080 inside.
       - "127.0.0.1:8081:8080"
+      - "127.0.0.1:8443:8443"
     read_only: true
     # Nginx writes its pid and temp files here.
     tmpfs:
       - /tmp
+    # Mounted, never baked into the image: the private key stays on this machine.
+    volumes:
+      - ./frontend/nginx/certs:/etc/nginx/certs:ro
     cap_drop:
       - ALL
     security_opt:
