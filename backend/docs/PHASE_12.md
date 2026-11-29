@@ -128,65 +128,10 @@ message; no token-shaped strings). The pre-rewrite backup bundle was then delete
 
 ### Slice 2: CI
 
-**Proposed 2026-11-29, waiting for review.** Rests on P4: one environment, CI as the gate.
-
-`.github/workflows/ci.yml` (new):
-
-```yaml
-name: CI
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-
-permissions:
-  contents: read
-
-jobs:
-  backend:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: backend/package-lock.json
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm run typecheck:db
-      - run: npm test
-      - run: npm run build
-      # Testcontainers starts Postgres, Redis, Kafka and Mailpit on the runner's Docker.
-      - run: npm run test:e2e
-
-  frontend:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: frontend
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run build
-```
+**Done 2026-11-29**, committed as `6319411` (workflow) and `08d946f` (test fix). Rests on P4: one
+environment, CI as the gate. `.github/workflows/ci.yml` runs two jobs on `ubuntu-24.04` for every
+push to `main` and every pull request: `backend` runs `npm ci`, lint, `typecheck`, `typecheck:db`,
+the unit tests, the build and the e2e suite; `frontend` runs `npm ci`, lint and the build.
 
 Why it looks like this:
 
@@ -221,55 +166,30 @@ Why it looks like this:
 - **Pushing straight to `main` stays allowed.** The gate is that the image job (slice 3) and the
   deploy (slice 6) `need` these jobs, so a red commit is never built into an image or deployed.
 
-Verify:
+**Found on the first run.** Run 46290495938 (`6319411`): `frontend` green in 20 s; `backend` green
+through the build, then 375 of 376 e2e tests passed and one failed: `test/cache.e2e-spec.ts >
+stampede > lets one caller recompute and the rest ride along` with `read ECONNRESET`. The
+application is not at fault; the test harness has a race. The test app is only `init()`ed, never
+listening (`test/create-test-app.ts`). Given a server that is not listening, supertest 7.2.2 starts
+it for the request and closes it when that request ends (`lib/test.js`, `serverAddress` and `end`).
+The stampede sends 50 requests at once: the first one starts the server, and when it finishes,
+`server.close()` runs while the rest are still waiting to be accepted, so the kernel resets them.
+The Windows host happens to accept all 50 first; the faster Linux runner does not. No other test
+sends concurrent requests to an unlistened server; `http-races.e2e-spec.ts` already listens once and
+targets the URL, which is the fix: the test now calls `app.listen(0, '127.0.0.1')` once and sends
+the 50 requests to `app.getUrl()`.
 
-1. Commit the workflow (with this doc) and push: both jobs green on `main`; record each job's
-   duration.
-2. Seen failing: on a throwaway branch, break one unit test and open a pull request. `backend` must
-   go red at `npm test` while `frontend` stays green. Close the pull request and delete the branch;
-   nothing reaches `main`.
+Verified:
 
-Tooling: the GitHub CLI (`gh`, from `winget`) would let the terminal read runs and failed-step
-logs and open and close the verification pull request. Without it, the run status comes from the
-public API and the pull request is opened on the website. The owner's choice.
-
-**First run, 2026-11-29 (`6319411`, run 46290495938).** `frontend` green in 20 s. `backend` green
-through lint, both typechecks, unit tests and build, then the e2e suite: **375 of 376 passed in
-117 s** (402 s on the Windows host), one failed:
-
-```
-FAIL  test/cache.e2e-spec.ts > Cache (e2e) > stampede > lets one caller recompute and the rest ride along
-Error: read ECONNRESET
-```
-
-The application is not at fault; the test harness has a race. The test app is only `init()`ed,
-never listening (`test/create-test-app.ts`). Given a server that is not listening, supertest 7.2.2
-starts it for the request and closes it when that request ends (`lib/test.js`, `serverAddress` and
-`end`). The stampede sends 50 requests at once: the first one starts the server, and when it
-finishes, `server.close()` runs while the rest are still waiting to be accepted, so the kernel
-resets them. The Windows host happens to accept all 50 first; the faster Linux runner does not. No
-other test sends concurrent requests to an unlistened server; `http-races.e2e-spec.ts` already
-listens once and targets the URL, which is the fix here too.
-
-Proposed change, `test/cache.e2e-spec.ts`:
-
-```ts
-  describe('stampede', () => {
-    it('lets one caller recompute and the rest ride along', async () => {
-      await redis.flushdb();
-      // Supertest would start the server for the first request and close it when that one ends.
-      await app.listen(0, '127.0.0.1');
-      const url = await app.getUrl();
-
-      const responses = await Promise.all(
-        Array.from({ length: 50 }, () =>
-          request(url).get('/api/v1/events').expect(200),
-        ),
-      );
-```
-
-Verify: lint and typecheck locally; push; the run green; then the same commit re-run twice, three
-green runs in a row. The failing run above is the broken version, seen failing.
+- **The broken version, seen failing:** run 46290495938 above.
+- **The fix, three times on the same commit:** run 46291535378 (`08d946f`), attempts 1 to 3 all
+  green. `backend` took 172 s, 165 s and 169 s with the e2e suite included; `frontend` 20 s, 11 s
+  and 16 s. The e2e suite takes about two minutes on the runner, against 402 s on the Windows host.
+- **The gate, seen failing:** draft pull request #1 broke one unit assertion. `backend` failed at
+  `npm test` after 32 s (`expected 'created_at' to be 'createdAt'`), the build and e2e steps were
+  skipped, `frontend` stayed green. Closed unmerged, branch deleted; `main` never saw it.
+- **Tooling:** GitHub CLI 2.106.0, logged in as NoelT14. Job logs need a login even on a public
+  repository; the anonymous API answers "Must have admin rights to Repository".
 
 ### Slice 3: arm64 images in GHCR
 
