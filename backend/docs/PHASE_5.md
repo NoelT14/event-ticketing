@@ -1,6 +1,6 @@
 # Faza 5 — Redis, Caching, Rate Limiting, BullMQ
 
-Kodi i çdo fajli të fazës, siç është në burim (`63fedbc`). Arsyetimi: `git show 96da660:backend/docs/PHASE_5.md`.
+Kodi i çdo fajli të fazës, siç është në burim (`a5b8cfd`). Arsyetimi: `git show 5a33ba4:backend/docs/PHASE_5.md`.
 
 ## 1. `backend/package.json`, varësitë e shtuara
 

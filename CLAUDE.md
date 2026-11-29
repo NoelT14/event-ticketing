@@ -461,7 +461,7 @@ Decisions confirmed by the owner on 2026-08-30, now locked:
 ### PHASE 4 — complete (2026-10-04)
 
 Transactions and concurrency. Reasoning, the EXPLAIN output and the strategy comparison are in
-`docs/PHASE_4.md`. Committed as `d9e90ae`.
+`docs/PHASE_4.md`. Committed as `2c9a0a3`.
 
 **Both writers on the hot row are protected, with different tools, because they make different
 decisions.** The buyer decrements through a single conditional `UPDATE` whose guard lives in the
@@ -491,8 +491,8 @@ rejects again. Lock ordering is fixed at `ticket_types` then `users`, which is w
 ### PHASE 5 — complete (2026-10-11)
 
 Redis, caching, rate limiting and BullMQ. `docs/PHASE_5.md` holds the complete code of every file;
-the version with the lesson and the reasoning is `git show 96da660:backend/docs/PHASE_5.md`.
-Committed as `8f63f77`, `480d650` and `a1aa84b`.
+the version with the lesson and the reasoning is `git show 5a33ba4:backend/docs/PHASE_5.md`.
+Committed as `51db949`, `1609b95` and `e5ba734`.
 
 Delivered and verified: Redis 8 in Compose with `noeviction` and AOF; one global `ioredis` client
 shared by the cache, the limiter and the health probe; cache-aside over the **mapped response DTO**
@@ -536,7 +536,7 @@ them from the Redis packages.
 ### PHASE 6 — complete (2026-10-21)
 
 Background jobs. `docs/PHASE_6.md` holds the code of every file; the version with the reasoning,
-findings and broken-code proofs is `git show 63fedbc:backend/docs/PHASE_6.md`. Slice 6
+findings and broken-code proofs is `git show a5b8cfd:backend/docs/PHASE_6.md`. Slice 6
 (emails): **password reset was built on 2026-10-24** as an auth feature of its own, with Mailpit in
 development (`docs/PASSWORD_RESET.md`). Verification and notification emails stay open until they
 have a business reason, and a real provider comes at Phase 12.
@@ -578,7 +578,7 @@ ioredis's offline queue until its retries run out.
 ### PHASE 7 — complete (2026-10-24)
 
 Events and the transactional outbox. `docs/PHASE_7.md` holds the code of every file; the plan with
-the reasoning is `git show 96da660:backend/docs/PHASE_7.md`.
+the reasoning is `git show 5a33ba4:backend/docs/PHASE_7.md`.
 
 Delivered and verified: `ReservationCreated`, `ReservationExpired` and `PaymentCompleted` written
 to an `outbox` table in the same transaction as the state change they record; a relay, run every
@@ -707,8 +707,8 @@ notification emails; and ~~demo data in the dev database is wiped by every `test
 ### PHASE 9 — complete (2026-11-07)
 
 Testing and Testcontainers, run as a hardening pass. `docs/PHASE_9.md` holds the reasoning, the
-findings and what verified each slice; the plan in Albanian is `git show 4735f7c:backend/docs/PHASE_9.md`.
-Committed as `8cb829b`.
+findings and what verified each slice; the plan in Albanian is `git show bf9178d:backend/docs/PHASE_9.md`.
+Committed as `e1631f1`.
 
 Decided by the owner on 2026-11-02 (V1 to V5 in the doc): one set of containers per run in Vitest's
 `globalSetup`; Kafka from the same `apache/kafka` image through `GenericContainer`; only the
@@ -751,8 +751,8 @@ becomes code-only once the phase is committed.
 ### PHASE 10 — complete (2026-11-21)
 
 Containerization. `docs/PHASE_10.md` holds the code of every file; the version with the reasoning,
-findings and broken-code proofs is `git show e06cd2f:backend/docs/PHASE_10.md`. Committed one
-slice per commit as `42112bd`, `cc45ba0`, `3db374f`, `21274a4` and `e06cd2f`.
+findings and broken-code proofs is `git show d8e074a:backend/docs/PHASE_10.md`. Committed one
+slice per commit as `00ffac6`, `1d3d48f`, `6d1b1ab`, `c5aed68` and `d8e074a`.
 
 Delivered and verified: one backend image (`node:24.22.1-trixie-slim`, two stages, devDependencies
 pruned, npm removed, root-owned files, user `node`, 345 MB) run by Compose under the `app` profile
@@ -795,8 +795,8 @@ Phase 11's replica; and the browser path to the API container driven with curl o
 ### PHASE 11 — complete (2026-11-23)
 
 Nginx, reverse proxy and HTTPS. `docs/PHASE_11.md` holds the code of every file; the version with
-the reasoning, findings and broken-code proofs is `git show 7904b1e:backend/docs/PHASE_11.md`.
-Committed one slice per commit as `49e5dcf`, `ed3cbbf`, `71ac8b4`, `dc80597` and `7904b1e`.
+the reasoning, findings and broken-code proofs is `git show 6ad47ed:backend/docs/PHASE_11.md`.
+Committed one slice per commit as `70d3c6b`, `5ff56ac`, `636583d`, `c1e5fbf` and `6ad47ed`.
 
 Delivered and verified: the reachable production advisories fixed first (`proxy-addr` 2.0.8, whose
 critical advisory is IP spoofing through trust subnets, `body-parser` 2.4.0, `qs` 6.17.1), plus

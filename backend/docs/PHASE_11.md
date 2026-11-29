@@ -3,7 +3,7 @@
 The code of every file the phase touched, as it is in source (2026-11-23). The lockfiles are left
 out: in `backend/`, `proxy-addr` 2.0.8, `body-parser` 2.4.0 and `qs` 6.17.1; in `frontend/`,
 `vite` 8.2.4 and `source-map-js` 1.2.2. The version with the reasoning, findings and broken-code
-proofs is `git show 7904b1e:backend/docs/PHASE_11.md`.
+proofs is `git show 6ad47ed:backend/docs/PHASE_11.md`.
 
 ## 1. `compose.yaml`
 

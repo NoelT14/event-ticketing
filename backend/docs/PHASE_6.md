@@ -1,6 +1,6 @@
 # Faza 6 — Punë në sfond
 
-Kodi i çdo fajli të fazës, siç është në burim (`63fedbc`). Arsyetimi: `git show 63fedbc:backend/docs/PHASE_6.md`.
+Kodi i çdo fajli të fazës, siç është në burim (`a5b8cfd`). Arsyetimi: `git show a5b8cfd:backend/docs/PHASE_6.md`.
 
 ## 1. `backend/src/reservation/reservation-queue.ts`
 

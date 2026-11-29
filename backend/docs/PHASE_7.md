@@ -1,6 +1,6 @@
 # Faza 7 — Ngjarjet dhe Transactional Outbox
 
-Kodi i çdo fajli të fazës, siç është në burim (2026-10-21). Plani me arsyetimin: `git show 96da660:backend/docs/PHASE_7.md`.
+Kodi i çdo fajli të fazës, siç është në burim (2026-10-21). Plani me arsyetimin: `git show 5a33ba4:backend/docs/PHASE_7.md`.
 
 ## 1. `backend/package.json`, varësitë e shtuara
 

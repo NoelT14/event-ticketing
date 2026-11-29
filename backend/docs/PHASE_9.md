@@ -2,7 +2,7 @@
 
 The record of Phase 9: why it was cut the way it was, what each slice delivered, what broke along
 the way, and what verified it. The code is in the source files, not here. The original plan, in
-Albanian, is `git show 4735f7c:backend/docs/PHASE_9.md`.
+Albanian, is `git show bf9178d:backend/docs/PHASE_9.md`.
 
 Implemented 2026-11-02 to 2026-11-07. **Not committed** at the time of writing.
 

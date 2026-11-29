@@ -2,7 +2,7 @@
 
 The code of every file the phase touched, as it is in source (2026-11-21). `package-lock.json` is
 left out, since npm generates it. The version with the reasoning, findings and broken-code proofs is
-`git show e06cd2f:backend/docs/PHASE_10.md`.
+`git show d8e074a:backend/docs/PHASE_10.md`.
 
 ## 1. `compose.yaml`
 
