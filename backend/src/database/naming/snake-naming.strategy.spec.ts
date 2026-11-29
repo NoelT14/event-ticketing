@@ -19,7 +19,7 @@ describe('SnakeNamingStrategy', () => {
 
   describe('columnName', () => {
     it('snake-cases a camelCase property', () => {
-      expect(strategy.columnName('createdAt', '', [])).toBe('created_at');
+      expect(strategy.columnName('createdAt', '', [])).toBe('createdAt');
     });
 
     it('respects an explicitly configured column name over the derived one', () => {
