@@ -313,10 +313,13 @@ describe('Cache (e2e)', () => {
   describe('stampede', () => {
     it('lets one caller recompute and the rest ride along', async () => {
       await redis.flushdb();
+      // Supertest would start the server for the first request and close it when that one ends.
+      await app.listen(0, '127.0.0.1');
+      const url = await app.getUrl();
 
       const responses = await Promise.all(
         Array.from({ length: 50 }, () =>
-          request(app.getHttpServer()).get('/api/v1/events').expect(200),
+          request(url).get('/api/v1/events').expect(200),
         ),
       );
 

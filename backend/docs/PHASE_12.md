@@ -233,6 +233,44 @@ Tooling: the GitHub CLI (`gh`, from `winget`) would let the terminal read runs a
 logs and open and close the verification pull request. Without it, the run status comes from the
 public API and the pull request is opened on the website. The owner's choice.
 
+**First run, 2026-11-29 (`6319411`, run 46290495938).** `frontend` green in 20 s. `backend` green
+through lint, both typechecks, unit tests and build, then the e2e suite: **375 of 376 passed in
+117 s** (402 s on the Windows host), one failed:
+
+```
+FAIL  test/cache.e2e-spec.ts > Cache (e2e) > stampede > lets one caller recompute and the rest ride along
+Error: read ECONNRESET
+```
+
+The application is not at fault; the test harness has a race. The test app is only `init()`ed,
+never listening (`test/create-test-app.ts`). Given a server that is not listening, supertest 7.2.2
+starts it for the request and closes it when that request ends (`lib/test.js`, `serverAddress` and
+`end`). The stampede sends 50 requests at once: the first one starts the server, and when it
+finishes, `server.close()` runs while the rest are still waiting to be accepted, so the kernel
+resets them. The Windows host happens to accept all 50 first; the faster Linux runner does not. No
+other test sends concurrent requests to an unlistened server; `http-races.e2e-spec.ts` already
+listens once and targets the URL, which is the fix here too.
+
+Proposed change, `test/cache.e2e-spec.ts`:
+
+```ts
+  describe('stampede', () => {
+    it('lets one caller recompute and the rest ride along', async () => {
+      await redis.flushdb();
+      // Supertest would start the server for the first request and close it when that one ends.
+      await app.listen(0, '127.0.0.1');
+      const url = await app.getUrl();
+
+      const responses = await Promise.all(
+        Array.from({ length: 50 }, () =>
+          request(url).get('/api/v1/events').expect(200),
+        ),
+      );
+```
+
+Verify: lint and typecheck locally; push; the run green; then the same commit re-run twice, three
+green runs in a row. The failing run above is the broken version, seen failing.
+
 ### Slice 3: arm64 images in GHCR
 
 A job added to `ci.yml`:
