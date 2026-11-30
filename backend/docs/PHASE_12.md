@@ -193,54 +193,102 @@ Verified:
 
 ### Slice 3: arm64 images in GHCR
 
-A job added to `ci.yml`:
+**Proposed 2026-11-29, waiting for review.** Rests on P3: images built by CI natively on arm64,
+tagged with the commit SHA, pushed to GHCR.
+
+A third job in `.github/workflows/ci.yml`:
 
 ```yaml
   images:
-    needs: [backend, frontend, validate]
+    needs: [backend, frontend]
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+    env:
+      BACKEND_IMAGE: ghcr.io/noelt14/event-ticketing-backend:${{ github.sha }}
+      WEB_IMAGE: ghcr.io/noelt14/event-ticketing-web:${{ github.sha }}
+      SOURCE: https://github.com/${{ github.repository }}
     steps:
-      - uses: actions/checkout@v5
-      # GHCR names must be lowercase; the owner name may not be.
-      - id: owner
-        run: echo "name=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          context: backend
-          platforms: linux/arm64
-          load: true
-          tags: ghcr.io/${{ steps.owner.outputs.name }}/event-ticketing-backend:${{ github.sha }}
-      - uses: docker/build-push-action@v6
-        with:
-          context: frontend
-          target: web
-          platforms: linux/arm64
-          load: true
-          tags: ghcr.io/${{ steps.owner.outputs.name }}/event-ticketing-web:${{ github.sha }}
-      # The arm64 native modules must load before anything is published.
+          persist-credentials: false
       - run: >
-          docker run --rm --entrypoint node ghcr.io/${{ steps.owner.outputs.name }}/event-ticketing-backend:${{ github.sha }}
-          -e "require('@confluentinc/kafka-javascript'); require('@node-rs/argon2'); console.log('native ok')"
+          docker build backend
+          --label "org.opencontainers.image.source=$SOURCE"
+          --label "org.opencontainers.image.revision=$GITHUB_SHA"
+          --tag "$BACKEND_IMAGE"
+      - run: >
+          docker build frontend --target web
+          --label "org.opencontainers.image.source=$SOURCE"
+          --label "org.opencontainers.image.revision=$GITHUB_SHA"
+          --tag "$WEB_IMAGE"
+      # The arm64 native modules must load before anything is published.
+      - run: |
+          docker run --rm --entrypoint node "$BACKEND_IMAGE" -e '
+            if (process.arch !== "arm64") throw new Error(`built for ${process.arch}`);
+            const kafka = require("@confluentinc/kafka-javascript");
+            require("@node-rs/argon2").hashSync("probe");
+            console.log("native ok:", process.arch, "librdkafka", kafka.librdkafkaVersion);
+          '
       - if: github.event_name == 'push'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - if: github.event_name == 'push'
         run: |
-          docker push ghcr.io/${{ steps.owner.outputs.name }}/event-ticketing-backend:${{ github.sha }}
-          docker push ghcr.io/${{ steps.owner.outputs.name }}/event-ticketing-web:${{ github.sha }}
+          docker push "$BACKEND_IMAGE"
+          docker push "$WEB_IMAGE"
 ```
 
-Pull requests build and probe but never push. After the first push the two packages are made
-public in GitHub's settings, so the server pulls without a token.
+Why it looks like this:
 
-Verify: both images in GHCR under the commit SHA, `linux/arm64`; `native ok` in the log.
+- **Built on an arm64 machine, not emulated.** `ubuntu-24.04-arm` is a GitHub-hosted Arm runner,
+  generally available and free in public repositories, with Docker 28, Buildx and Compose
+  installed. Building there means `npm ci` installs the real Linux arm64 binaries of librdkafka,
+  argon2, rolldown and lightningcss, exactly what the Oracle server runs. Cross-building from x64
+  would need QEMU emulation, which is several times slower and can hide architecture bugs.
+- **Plain `docker build`, no Docker actions.** On a native runner one platform needs no Buildx
+  setup, and Docker 28 builds with BuildKit by default. `docker/setup-buildx-action`,
+  `docker/build-push-action` and `docker/login-action` would be three more third-party actions to
+  pin and trust, for features not used yet (multi-platform, a layer cache, attestations). If the
+  build time hurts, a cache is the first thing to add.
+- **`needs: [backend, frontend]`.** An image exists only for a commit that passed every check.
+  Slice 4 adds its Compose check to this list.
+- **The tag is the full commit SHA, and nothing else.** It is immutable: the image named
+  `...:<sha>` is always exactly that commit's code, so a deploy and a rollback name precisely what
+  they run. No `latest`, which means "whatever was pushed last" and cannot be rolled back to.
+- **The owner is written in lowercase.** GHCR refuses capitals and the account is `NoelT14`; a
+  constant is clearer than computing it.
+- **`packages: write` on this job only.** The other jobs keep a read-only token. On a pull request
+  the push steps are skipped, so a pull request builds and probes but never publishes; a pull
+  request from a fork gets a read-only token anyway.
+- **The two `org.opencontainers.image` labels.** `source` connects each package to this
+  repository on GitHub, and `revision` records the commit inside the image, so `docker inspect` on
+  the server answers "what code is this?" without trusting the tag.
+- **The probe.** Both images build natively, so the frontend's native tools are proven by its
+  build succeeding. The backend's native modules only load at run time: the probe checks the
+  architecture, loads the Kafka client (librdkafka) and hashes with argon2 inside the built
+  image, before anything is published. The web image is not started here: its Nginx needs a
+  certificate and the `api` host, which slice 4 provides.
+- **The login token** is the job's own `GITHUB_TOKEN`, valid only while the job runs. It goes in
+  through stdin, never on the command line where it would show in the process list.
+
+After the first push, **you** make both packages public (GitHub, your profile, **Packages**, each
+package, **Package settings**, **Change visibility**), so the server pulls without credentials.
+Public packages have no storage limit.
+
+Verify:
+
+1. Push: `images` green after `backend` and `frontend`; its log shows
+   `native ok: arm64 librdkafka 2.16.0`.
+2. GHCR holds both images under the commit SHA, for `linux/arm64`, with the two labels
+   (`docker buildx imagetools inspect`).
+3. Once public, an anonymous pull works: a token from `ghcr.io/token` with no credentials, then
+   the manifest read with it.
+4. Seen failing: a throwaway pull request deletes argon2's arm64 binding from the runtime image;
+   `images` must go red at the probe. Closed unmerged, branch deleted.
 
 ### Slice 4: production configuration, run locally first
 
