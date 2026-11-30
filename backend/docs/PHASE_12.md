@@ -193,54 +193,15 @@ Verified:
 
 ### Slice 3: arm64 images in GHCR
 
-**Proposed 2026-11-29, waiting for review.** Rests on P3: images built by CI natively on arm64,
-tagged with the commit SHA, pushed to GHCR.
-
-A third job in `.github/workflows/ci.yml`:
-
-```yaml
-  images:
-    needs: [backend, frontend]
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write
-    env:
-      BACKEND_IMAGE: ghcr.io/noelt14/event-ticketing-backend:${{ github.sha }}
-      WEB_IMAGE: ghcr.io/noelt14/event-ticketing-web:${{ github.sha }}
-      SOURCE: https://github.com/${{ github.repository }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: >
-          docker build backend
-          --label "org.opencontainers.image.source=$SOURCE"
-          --label "org.opencontainers.image.revision=$GITHUB_SHA"
-          --tag "$BACKEND_IMAGE"
-      - run: >
-          docker build frontend --target web
-          --label "org.opencontainers.image.source=$SOURCE"
-          --label "org.opencontainers.image.revision=$GITHUB_SHA"
-          --tag "$WEB_IMAGE"
-      # The arm64 native modules must load before anything is published.
-      - run: |
-          docker run --rm --entrypoint node "$BACKEND_IMAGE" -e '
-            if (process.arch !== "arm64") throw new Error(`built for ${process.arch}`);
-            const kafka = require("@confluentinc/kafka-javascript");
-            require("@node-rs/argon2").hashSync("probe");
-            console.log("native ok:", process.arch, "librdkafka", kafka.librdkafkaVersion);
-          '
-      - if: github.event_name == 'push'
-        env:
-          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-      - if: github.event_name == 'push'
-        run: |
-          docker push "$BACKEND_IMAGE"
-          docker push "$WEB_IMAGE"
-```
+**Done 2026-11-30**, committed as `3690e83`. Rests on P3: images built by CI natively on arm64,
+tagged with the commit SHA, pushed to GHCR. A third job in `.github/workflows/ci.yml`, `images`,
+runs on `ubuntu-24.04-arm` after `backend` and `frontend`: it builds the backend image and the
+frontend's `web` stage with plain `docker build`, labels both with
+`org.opencontainers.image.source` and `.revision`, runs a probe inside the backend image, and on a
+push to `main` logs in to GHCR with the job's token and pushes
+`ghcr.io/noelt14/event-ticketing-backend:<sha>` and `ghcr.io/noelt14/event-ticketing-web:<sha>`.
+The probe throws unless `process.arch` is `arm64`, loads `@confluentinc/kafka-javascript` and
+hashes once with `@node-rs/argon2`.
 
 Why it looks like this:
 
@@ -275,20 +236,31 @@ Why it looks like this:
 - **The login token** is the job's own `GITHUB_TOKEN`, valid only while the job runs. It goes in
   through stdin, never on the command line where it would show in the process list.
 
-After the first push, **you** make both packages public (GitHub, your profile, **Packages**, each
-package, **Package settings**, **Change visibility**), so the server pulls without credentials.
-Public packages have no storage limit.
+**Found on the first push: the packages came out public.** The plan had the owner switch both
+packages to public by hand. An anonymous client could already pull them: a token requested from
+`ghcr.io/token` with no credentials read both manifests (HTTP 200). They take the visibility of the
+public repository they were published from, which the `source` label ties them to. No manual
+step.
 
-Verify:
+Verified:
 
-1. Push: `images` green after `backend` and `frontend`; its log shows
-   `native ok: arm64 librdkafka 2.16.0`.
-2. GHCR holds both images under the commit SHA, for `linux/arm64`, with the two labels
-   (`docker buildx imagetools inspect`).
-3. Once public, an anonymous pull works: a token from `ghcr.io/token` with no credentials, then
-   the manifest read with it.
-4. Seen failing: a throwaway pull request deletes argon2's arm64 binding from the runtime image;
-   `images` must go red at the probe. Closed unmerged, branch deleted.
+- **Run 46450701007 (`3690e83`), all green:** `frontend` 23 s, `backend` 2 min 42 s, `images`
+  59 s (backend image built in 26 s, web in 7 s, both pushed in 22 s). The probe printed
+  `native ok: arm64 librdkafka 2.16.0`.
+- **What the server will pull, read anonymously from GHCR:** both images are single-platform
+  `linux/arm64` manifests; the backend runs as `node` with `node dist/api.js`, the web image as
+  user 101 with Nginx; both carry `revision=3690e83...` and
+  `source=https://github.com/NoelT14/event-ticketing`. Compressed download: 109.4 MB backend,
+  26.1 MB web.
+- **The probe, seen failing:** draft pull request #2 deleted argon2's arm64 binding from the
+  runtime stage (`RUN rm -rf node_modules/@node-rs/argon2-linux-arm64-*`). `backend` and
+  `frontend` passed; `images` failed at the probe with `Error: Cannot find native binding` from
+  `@node-rs/argon2`, and login and push were skipped. Closed unmerged, branch deleted.
+
+Still open: every commit to `main` adds one tag per image and nothing removes old ones (layers
+are shared, and public storage is free); a cleanup policy can wait until it matters. The web
+image keeps the Nginx base image's other `org.opencontainers` labels (title, description,
+version), which describe the base, not this project.
 
 ### Slice 4: production configuration, run locally first
 
